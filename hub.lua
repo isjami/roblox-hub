@@ -2,6 +2,7 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local MarketplaceService = game:GetService("MarketplaceService")
 local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
 
 local player = Players.LocalPlayer
 local BASE_URL = "https://raw.githubusercontent.com/isjami/roblox-hub/main/games/"
@@ -20,7 +21,7 @@ local function fetchScript(url)
 	local finalUrl = CACHE_BUST and (url .. (url:find("?", 1, true) and "&" or "?") .. "t=" .. tostring(os.clock())) or url
 	local ok, body = pcall(function() return game:HttpGet(finalUrl) end)
 	if not ok or type(body) ~= "string" or #body == 0 then return nil end
-	if body:match("^%s*404:%s*Not%s+Found") then return nil end
+	if body:match("^%s*<!DOCTYPE") or body:match("^%s*<html") or body:match("^%s*404:%s*Not%s+Found") then return nil end
 	return body
 end
 
@@ -92,23 +93,43 @@ end
 -- 4. Settings Tab (Bottom Tab - WITH WORKING HOTKEY)
 local SettingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
 
+local toggleKey = Enum.KeyCode.RightShift
+local isVisible = true
+
+local function toggleWindow()
+	isVisible = not isVisible
+	if Window.Toggle then
+		pcall(function() Window:Toggle() end)
+	elseif Window.Frame then
+		Window.Frame.Visible = isVisible
+	end
+end
+
 SettingsTab:Keybind({
 	Title = "Toggle UI",
 	Desc = "Minimize / Maximize Hub (Default: RightShift)",
-	Default = Enum.KeyCode.RightShift,
-	Callback = function() end, -- Empty callback required by some WindUI versions
-	OnPressed = function()
-		-- This toggles the UI visibility
-		if Window and Window.Toggle then
-			Window:Toggle()
+	Default = toggleKey,
+	Value = toggleKey,
+	Callback = function(key)
+		if typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode then
+			toggleKey = key
+		elseif type(key) == "string" and Enum.KeyCode[key] then
+			toggleKey = Enum.KeyCode[key]
 		end
-	end
+	end,
 })
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == toggleKey then
+		toggleWindow()
+	end
+end)
 
 SettingsTab:Button({
 	Title = "Rejoin Server",
 	Desc = "Teleport to the same server instance",
 	Callback = function()
-		game.TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
 	end
 })
