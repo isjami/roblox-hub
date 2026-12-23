@@ -6,11 +6,14 @@ local BASE_URL = "https://raw.githubusercontent.com/isjami/roblox-hub/main/games
 local CACHE_BUST = true
 
 local function fetchScript(url: string): string?
-	local finalUrl = CACHE_BUST and (url .. (url:find("?", 1, true) and "&" or "?") .. "t=" .. os.clock()) or url
+	local finalUrl = CACHE_BUST and (url .. (url:find("?", 1, true) and "&" or "?") .. "t=" .. tostring(os.clock())) or url
 	local ok, body = pcall(function()
 		return game:HttpGet(finalUrl)
 	end)
 	if not ok or type(body) ~= "string" or #body == 0 then
+		return nil
+	end
+	if body:match("^%s*404:%s*Not%s+Found") then
 		return nil
 	end
 	return body
@@ -45,7 +48,6 @@ local Window = WindUI:CreateWindow({
 	Size = UDim2.fromOffset(360, 220),
 })
 
--- Shared context passed to every per-game module
 local ctx = {
 	WindUI = WindUI,
 	Window = Window,
@@ -55,22 +57,38 @@ local ctx = {
 	getFinishTarget = getFinishTarget,
 }
 
+local function runModule(code: string, label: string): boolean
+	local fn, compileErr = loadstring(code)
+	if not fn then
+		warn("[Hub] Compile error (" .. label .. "):", compileErr)
+		return false
+	end
+
+	local ok, modOrErr = pcall(fn)
+	if not ok then
+		warn("[Hub] Load error (" .. label .. "):", modOrErr)
+		return false
+	end
+
+	if type(modOrErr) ~= "function" then
+		warn("[Hub] Module (" .. label .. ") must return function(ctx), got", type(modOrErr))
+		return false
+	end
+
+	local ran, runErr = pcall(modOrErr, ctx)
+	if not ran then
+		warn("[Hub] Runtime error (" .. label .. "):", runErr)
+		return false
+	end
+	return true
+end
+
 local placeUrl = ("%s%d.lua"):format(BASE_URL, game.PlaceId)
 local gameCode = fetchScript(placeUrl)
 
-if gameCode then
-	local fn, err = loadstring(gameCode)
-	if fn then
-		task.spawn(fn, ctx)
-	else
-		warn("[Hub] Compile error for " .. game.PlaceId .. ": " .. tostring(err))
-	end
-else
+if not (gameCode and runModule(gameCode, tostring(game.PlaceId))) then
 	local fallback = fetchScript(BASE_URL .. "default.lua")
-	if fallback then
-		local fn = loadstring(fallback)
-		if fn then task.spawn(fn, ctx) end
-	else
+	if not (fallback and runModule(fallback, "default")) then
 		local Tab = Window:Tab({ Title = "Info", Icon = "info" })
 		Tab:Paragraph({
 			Title = "Unsupported Game",
