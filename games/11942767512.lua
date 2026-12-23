@@ -4,7 +4,7 @@ return function(ctx)
     local RunService = game:GetService("RunService")
     
     -- Config
-    local COOLDOWN = 0.3 -- Seconds between teleports
+    local COOLDOWN = 0.3 
     local OFFSET = Vector3.new(0, 4, 0)
     
     -- State
@@ -13,7 +13,7 @@ return function(ctx)
     local loopConnection = nil
     
     -- Create Tab
-    local Tab = Window:Tab({ Title = "Autofarm", Icon = "repeat" })
+    local Tab = Window:Tab({ Title = "Shrink Obby", Icon = "zap" })
     
     -- Logic Function
     local function doTeleport()
@@ -24,9 +24,6 @@ return function(ctx)
         local char = player.Character
         if not target or not char then return end
         
-        local root = char:FindFirstChild("HumanoidRootPart")
-        if not root then return end
-        
         -- Get CFrame safely
         local cf = nil
         if target:IsA("BasePart") then
@@ -36,7 +33,6 @@ return function(ctx)
         end
         
         if cf then
-            -- Use PivotTo for better compatibility than CFrame =
             char:PivotTo(cf + OFFSET)
             lastTpTime = now
         end
@@ -45,9 +41,10 @@ return function(ctx)
     local function toggleFarm(state)
         isEnabled = state
         if isEnabled then
-            if not loopConnection then
-                loopConnection = RunService.Heartbeat:Connect(doTeleport)
-            end
+            -- Disconnect old one just in case
+            if loopConnection then loopConnection:Disconnect() end
+            -- Start new loop
+            loopConnection = RunService.Heartbeat:Connect(doTeleport)
         else
             if loopConnection then
                 loopConnection:Disconnect()
@@ -56,15 +53,18 @@ return function(ctx)
         end
     end
     
-    -- UI Elements (Ordered logically)
+    -- UI Elements
     
-    -- 1. Main Toggle
+    -- 1. Main Toggle (FIXED)
     Tab:Toggle({
         Title = "Auto Teleport",
-        Desc = "Automatically loops to the next stage",
-        Value = false,
+        Desc = "Loops to the next stage automatically",
+        Default = false, -- Use Default instead of Value for WindUI
         Callback = function(val)
-            toggleFarm(val)
+            -- Wrap in task.spawn to prevent UI freeze if logic hangs
+            task.spawn(function()
+                toggleFarm(val)
+            end)
         end
     })
     
@@ -73,17 +73,11 @@ return function(ctx)
         Title = "Teleport Once",
         Desc = "Skip current stage immediately",
         Callback = function()
-            doTeleport()
+            task.spawn(doTeleport)
         end
     })
-    
-    -- 3. Info / Spacer
-    Tab:Paragraph({
-        Title = "Note",
-        Desc = "Use the 'Settings' tab to change the UI Toggle key."
-    })
 
-    -- Cleanup if script reloads
+    -- Cleanup
     ctx.Cleanup = function()
         if loopConnection then loopConnection:Disconnect() end
     end
