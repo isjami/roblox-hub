@@ -6,22 +6,20 @@ local TeleportService = game:GetService("TeleportService")
 
 local player = Players.LocalPlayer
 local BASE_URL = "https://raw.githubusercontent.com/isjami/roblox-hub/main/games/"
-local CACHE_BUST = true -- Set to false if you don't want to bypass cache
+local CACHE_BUST = true
 
 -- 1. Get Game Name for Subtitle
 local gameName = "Unknown Game"
 pcall(function()
 	local info = MarketplaceService:GetProductInfo(game.PlaceId)
-	if info and info.Name then
-		gameName = info.Name
-	end
+	if info and info.Name then gameName = info.Name end
 end)
 
 local function fetchScript(url)
 	local finalUrl = CACHE_BUST and (url .. (url:find("?", 1, true) and "&" or "?") .. "t=" .. tostring(os.clock())) or url
 	local ok, body = pcall(function() return game:HttpGet(finalUrl) end)
 	if not ok or type(body) ~= "string" or #body == 0 then return nil end
-	if body:match("^%s*<!DOCTYPE") or body:match("^%s*<html") or body:match("^%s*404:%s*Not%s+Found") then return nil end
+	if body:match("^%s*404:%s*Not%s+Found") then return nil end
 	return body
 end
 
@@ -34,9 +32,7 @@ local function getFinishTarget()
 	local gui = player:FindFirstChild("PlayerGui")
 	local container = gui and gui:FindFirstChild("FinishHighlightContainer")
 	local hl = container and container:FindFirstChild("NextFinishHighlight")
-	if hl and hl:IsA("Highlight") and hl.Adornee then
-		return hl.Adornee
-	end
+	if hl and hl:IsA("Highlight") and hl.Adornee then return hl.Adornee end
 	local finishes = workspace:FindFirstChild("Finishes")
 	return finishes and finishes:FindFirstChild("0")
 end
@@ -90,17 +86,50 @@ if not hasGameScript then
 	end
 end
 
--- 4. Settings Tab (Bottom Tab - WITH WORKING HOTKEY)
+-- 4. Settings Tab (WITH YOUR FIX)
 local SettingsTab = Window:Tab({ Title = "Settings", Icon = "settings" })
 
 local toggleKey = Enum.KeyCode.RightShift
 local isVisible = true
 
+local function parseKeyCode(key)
+	if typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode then
+		return key
+	end
+	if type(key) == "string" then
+		local clean = key:gsub("^Enum%.KeyCode%.", "")
+		if Enum.KeyCode[clean] then return Enum.KeyCode[clean] end
+		local upper = clean:upper()
+		if Enum.KeyCode[upper] then return Enum.KeyCode[upper] end
+	end
+	return nil
+end
+
 local function toggleWindow()
 	isVisible = not isVisible
-	if Window.Toggle then
-		pcall(function() Window:Toggle() end)
-	elseif Window.Frame then
+	for _, method in ipairs({ "Toggle", "Minimize" }) do
+		if type(Window[method]) == "function" then
+			if pcall(function() Window[method](Window) end) then return end
+		end
+	end
+
+	local roots = {}
+	if typeof(gethui) == "function" then
+		pcall(function() table.insert(roots, gethui()) end)
+	end
+	pcall(function() table.insert(roots, game:GetService("CoreGui")) end)
+	table.insert(roots, player:WaitForChild("PlayerGui"))
+
+	for _, root in ipairs(roots) do
+		for _, gui in ipairs(root:GetChildren()) do
+			if gui:IsA("ScreenGui") and (gui.Name:find("WindUI") or gui:FindFirstChild("Jami's Hub", true)) then
+				gui.Enabled = isVisible
+				return
+			end
+		end
+	end
+
+	if Window.Frame and Window.Frame:IsA("GuiObject") then
 		Window.Frame.Visible = isVisible
 	end
 end
@@ -108,14 +137,10 @@ end
 SettingsTab:Keybind({
 	Title = "Toggle UI",
 	Desc = "Minimize / Maximize Hub (Default: RightShift)",
-	Default = toggleKey,
-	Value = toggleKey,
+	Default = "RightShift",
 	Callback = function(key)
-		if typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode then
-			toggleKey = key
-		elseif type(key) == "string" and Enum.KeyCode[key] then
-			toggleKey = Enum.KeyCode[key]
-		end
+		local kc = parseKeyCode(key)
+		if kc then toggleKey = kc end
 	end,
 })
 
@@ -131,5 +156,5 @@ SettingsTab:Button({
 	Desc = "Teleport to the same server instance",
 	Callback = function()
 		TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
-	end
+	end,
 })
