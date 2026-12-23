@@ -1,82 +1,90 @@
 return function(ctx)
-	local Window = ctx.Window
-	local player = ctx.player
-	local RunService = game:GetService("RunService")
-	
-	-- Configuration
-	local CONFIG = {
-		COOLDOWN = 0.5,
-		OFFSET_Y = 4,
-		HOTKEY = Enum.KeyCode.RightShift
-	}
-	
-	-- State
-	local isEnabled = false
-	local lastTeleportTime = 0
-	local heartbeatConn = nil
-	
-	local Tab = Window:Tab({ Title = "Autofarm", Icon = "repeat" })
-	
-	-- Use the Hub's optimized finish detection instead of GetDescendants spam
-	local function getNextTarget()
-		return ctx.getFinishTarget()
-	end
-	
-	local function doTeleport()
-		local now = tick()
-		if now - lastTeleportTime < CONFIG.COOLDOWN then return end
-		
-		local target = getNextTarget()
-		local char = player.Character
-		if not target or not char then return end
-		
-		local cf = target:IsA("BasePart") and target.CFrame 
-			or (target:IsA("Model") and target:GetPivot())
-			
-		if cf then
-			char:PivotTo(cf + Vector3.new(0, CONFIG.OFFSET_Y, 0))
-			lastTeleportTime = now
-		end
-	end
-	
-	-- Toggle Logic
-	local function setEnabled(state)
-		isEnabled = state
-		if isEnabled and not heartbeatConn then
-			heartbeatConn = RunService.Heartbeat:Connect(doTeleport)
-		elseif not isEnabled and heartbeatConn then
-			heartbeatConn:Disconnect()
-			heartbeatConn = nil
-		end
-	end
-	
-	-- UI Elements
-	Tab:Toggle({
-		Title = "Auto Teleport",
-		Desc = "Automatically move to next finish point",
-		Value = false,
-		Callback = setEnabled
-	})
-	
-	Tab:Keybind({
-		Title = "Toggle Hotkey",
-		Default = CONFIG.HOTKEY,
-		Callback = function(key)
-			CONFIG.HOTKEY = key
-		end,
-		OnPressed = function()
-			setEnabled(not isEnabled)
-		end
-	})
-	
-	Tab:Button({
-		Title = "Teleport Once",
-		Desc = "Single teleport to current finish",
-		Callback = doTeleport
-	})
-	
-	-- Cleanup on unload
-	ctx.Cleanup = function()
-		if heartbeatConn then heartbeatConn:Disconnect() end
-	end
+    local Window = ctx.Window
+    local player = ctx.player
+    local RunService = game:GetService("RunService")
+    
+    -- Config
+    local COOLDOWN = 0.3 -- Seconds between teleports
+    local OFFSET = Vector3.new(0, 4, 0)
+    
+    -- State
+    local isEnabled = false
+    local lastTpTime = 0
+    local loopConnection = nil
+    
+    -- Create Tab
+    local Tab = Window:Tab({ Title = "Autofarm", Icon = "repeat" })
+    
+    -- Logic Function
+    local function doTeleport()
+        local now = tick()
+        if now - lastTpTime < COOLDOWN then return end
+        
+        local target = ctx.getFinishTarget()
+        local char = player.Character
+        if not target or not char then return end
+        
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        
+        -- Get CFrame safely
+        local cf = nil
+        if target:IsA("BasePart") then
+            cf = target.CFrame
+        elseif target:IsA("Model") then
+            cf = target:GetPivot()
+        end
+        
+        if cf then
+            -- Use PivotTo for better compatibility than CFrame =
+            char:PivotTo(cf + OFFSET)
+            lastTpTime = now
+        end
+    end
+    
+    local function toggleFarm(state)
+        isEnabled = state
+        if isEnabled then
+            if not loopConnection then
+                loopConnection = RunService.Heartbeat:Connect(doTeleport)
+            end
+        else
+            if loopConnection then
+                loopConnection:Disconnect()
+                loopConnection = nil
+            end
+        end
+    end
+    
+    -- UI Elements (Ordered logically)
+    
+    -- 1. Main Toggle
+    Tab:Toggle({
+        Title = "Auto Teleport",
+        Desc = "Automatically loops to the next stage",
+        Value = false,
+        Callback = function(val)
+            toggleFarm(val)
+        end
+    })
+    
+    -- 2. Manual Action
+    Tab:Button({
+        Title = "Teleport Once",
+        Desc = "Skip current stage immediately",
+        Callback = function()
+            doTeleport()
+        end
+    })
+    
+    -- 3. Info / Spacer
+    Tab:Paragraph({
+        Title = "Note",
+        Desc = "Use the 'Settings' tab to change the UI Toggle key."
+    })
+
+    -- Cleanup if script reloads
+    ctx.Cleanup = function()
+        if loopConnection then loopConnection:Disconnect() end
+    end
 end
