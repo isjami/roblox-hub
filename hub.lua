@@ -2,7 +2,7 @@ local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 
-local BASE_URL = "https://raw.githubusercontent.com/<USER>/<REPO>/main/games/"
+local BASE_URL = "https://raw.githubusercontent.com/isjami/roblox-hub/main/games/"
 local CACHE_BUST = true
 
 local function fetchScript(url: string): string?
