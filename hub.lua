@@ -13,7 +13,7 @@ local function fetchScript(url: string): string?
 	if not ok or type(body) ~= "string" or #body == 0 then
 		return nil
 	end
-	if body:match("^%s*404:%s*Not%s+Found") then
+	if body:match("^%s*<!DOCTYPE") or body:match("^%s*<html") or body:match("^%s*404:") then
 		return nil
 	end
 	return body
@@ -92,7 +92,7 @@ if not (gameCode and runModule(gameCode, tostring(game.PlaceId))) then
 		local Tab = Window:Tab({ Title = "Info", Icon = "info" })
 		Tab:Paragraph({
 			Title = "Unsupported Game",
-			Desc = ("No script found for PlaceId %d."):format(game.PlaceId),
+			Desc = ("No valid script found for PlaceId %d.\nURL: %s"):format(game.PlaceId, placeUrl),
 		})
 	end
 end
