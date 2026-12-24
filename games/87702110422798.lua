@@ -574,7 +574,7 @@ return function(ctx)
 	-- FILTER TAB
 	-- ==========================================
 
-	local FilterTab = Window:Tab({ Title = "Filter", Icon = "filter" })
+	local FilterTab = Window:Tab({ Title = "Filter", Icon = "funnel" })
 
 	FilterTab:Dropdown({
 		Title = "Rarities",
