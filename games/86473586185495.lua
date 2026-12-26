@@ -12,12 +12,17 @@ return function(ctx)
 	local configModule = EggGame and EggGame:WaitForChild("Config", 15)
 	if not Market or not configModule then error("Market remote or Config not found") end
 
+	local TrainUpgrade = Remotes:WaitForChild("TrainUpgrade", 5)
+	local UpgradeIncubator = Remotes:WaitForChild("UpgradeIncubator", 5)
+
 	local Config = require(configModule)
 	local okShared, Shared = pcall(function()
 		return require(ReplicatedStorage:WaitForChild("Shared", 10):WaitForChild("Config", 10))
 	end)
 	local MarketCfg = okShared and type(Shared) == "table" and Shared.Market or {}
 	local CURRENCY = MarketCfg.CashOff and "Points" or "Cash"
+	local MIN_PRICE = tonumber(MarketCfg.MinPrice) or 1
+	local MAX_LISTINGS = tonumber(MarketCfg.MaxListings) or 10
 
 	-- Running the hub again, or closing it, stops this copy's loops
 	local env = getgenv and getgenv() or _G
@@ -115,7 +120,7 @@ return function(ctx)
 
 	local WHY = {
 		Gone = "taken", PriceUp = "price up", Later = "busy", Poor = "no " .. CURRENCY,
-		Refunded = "refunded", Bad = "gone", Full = "10 listings max", Pending = "busy",
+		Refunded = "refunded", Bad = "gone", Full = MAX_LISTINGS .. " listings max", Pending = "busy",
 	}
 	local function why(r) return r and (WHY[r.code] or tostring(r.code)) or "no answer" end
 	local function isBusy(r) return r ~= nil and (r.code == "Later" or r.code == "Pending") end
@@ -144,6 +149,10 @@ return function(ctx)
 		})
 	end
 
+	local function optionName(option)
+		return type(option) == "table" and option.Title or option
+	end
+
 	local function multiDropdown(tab, title, desc, values, selected, onChange)
 		local initial = {}
 		for _, name in values do
@@ -160,7 +169,7 @@ return function(ctx)
 			Callback = function(options)
 				local set = {}
 				for _, option in type(options) == "table" and options or { options } do
-					local name = type(option) == "table" and option.Title or option
+					local name = optionName(option)
 					if name then set[name] = true end
 				end
 				onChange(set)
@@ -258,8 +267,7 @@ return function(ctx)
 		Values = { "Percent", "Flat Amount" },
 		Value = "Percent",
 		Callback = function(option)
-			local name = type(option) == "table" and option.Title or option
-			settings.markupMode = name == "Flat Amount" and "add" or "pct"
+			settings.markupMode = optionName(option) == "Flat Amount" and "add" or "pct"
 		end,
 	})
 
@@ -289,7 +297,7 @@ return function(ctx)
 			or math.floor(paid + settings.markupAdd)
 		local max = MarketCfg.MaxPrice
 		if type(max) == "table" then max = max[CURRENCY] end
-		return math.clamp(price, tonumber(MarketCfg.MinPrice) or 1, tonumber(max) or math.huge)
+		return math.clamp(price, MIN_PRICE, tonumber(max) or math.huge)
 	end
 
 	-- Sell handle: PetId for pets, EggId for eggs, the Tool itself for fruits
@@ -306,15 +314,15 @@ return function(ctx)
 
 	local function itemTools(kind)
 		local found = {}
-		local function scan(root)
+		local function collect(root)
 			if not root then return end
 			for _, tool in root:GetChildren() do
 				local handle = handleOf(kind, tool)
 				if handle then found[handle] = tool end
 			end
 		end
-		scan(player:FindFirstChildOfClass("Backpack"))
-		scan(player.Character)
+		collect(player:FindFirstChildOfClass("Backpack"))
+		collect(player.Character)
 		return found
 	end
 
@@ -388,7 +396,203 @@ return function(ctx)
 		end
 	end)
 
-	-- 10. Auto Relist
+	-- 10. Sell From Inventory
+	local bag = {
+		selected = {}, -- [group key] = true
+		price = nil, -- must be set before anything is listed
+		count = 1,
+		auto = false,
+		busy = false,
+	}
+	local labelToKey = {}
+	local recentlyListed = {}
+
+	local function describe(kind, tool)
+		if kind == "Pet" then
+			return {
+				Name = tool:GetAttribute("PetSpecies"), Tier = tool:GetAttribute("PetTier"),
+				Mutation = tool:GetAttribute("PetMutation"), Giant = tool:GetAttribute("PetGiant"),
+			}
+		elseif kind == "Egg" then
+			return { Name = tool.Name, Mutation = tool:GetAttribute("EggMutation"), Giant = tool:GetAttribute("EggGiant") }
+		end
+		return {
+			Name = tool:GetAttribute("Fruit"),
+			Mutation = tool:GetAttribute("Mutation"), Giant = tool:GetAttribute("Giant"),
+		}
+	end
+
+	-- Only identical items share a key
+	local function groupKey(kind, e)
+		return table.concat({
+			kind, tostring(e.Tier), tostring(e.Name), e.Mutation or "Normal", tostring(tonumber(e.Giant) or 0),
+		}, "|")
+	end
+
+	local function bagLabels()
+		local groups = {}
+		for _, kind in KINDS do
+			for _, tool in itemTools(kind) do
+				local e = describe(kind, tool)
+				local key = groupKey(kind, e)
+				groups[key] = groups[key] or { kind = kind, e = e, count = 0 }
+				groups[key].count += 1
+			end
+		end
+
+		labelToKey = {}
+		local labels = {}
+		for key, group in groups do
+			local e = group.e
+			local base = ("%s: %s%s"):format(group.kind, e.Tier and (e.Tier .. " ") or "", itemName(e.Name, e.Mutation))
+			if (tonumber(e.Giant) or 0) > 0 then base ..= " Giant" end
+			if group.kind == "Pet" then base ..= " " .. money(income(e)) .. "/s" end
+			base ..= " x" .. group.count
+
+			local label, n = base, 1
+			while labelToKey[label] do
+				n += 1
+				label = base .. " #" .. n
+			end
+			labelToKey[label] = key
+			table.insert(labels, label)
+		end
+		table.sort(labels)
+		return labels
+	end
+
+	local function notify(content)
+		WindUI:Notify({ Title = "Sell From Inventory", Content = content, Duration = 4 })
+	end
+
+	-- Returns how many were listed, and why it stopped early (if it did)
+	local function listBag(limit, keepGoing)
+		local listed = 0
+		for _, kind in KINDS do
+			for handle, tool in itemTools(kind) do
+				if listed >= limit or not (alive() and keepGoing()) then return listed end
+				local e = describe(kind, tool)
+				local recent = recentlyListed[handle]
+				if bag.selected[groupKey(kind, e)] and not (recent and os.clock() - recent < 30) then
+					local price = bag.price
+					local name = itemName(e.Name, e.Mutation)
+					local r
+					for _ = 1, 6 do
+						r = ask("sell", handle, kind, CURRENCY, price)
+						if not isBusy(r) then break end
+						task.wait(1.5)
+					end
+
+					if r and r.ok then
+						listed += 1
+						recentlyListed[handle] = os.clock()
+						claimed[handle] = true
+						history("Listed", name, price)
+					elseif r and r.code == "Full" then
+						return listed, "all listing slots are full"
+					else
+						recentlyListed[handle] = os.clock()
+						history("Failed", name, price, "sell: " .. why(r))
+					end
+					task.wait(1)
+				end
+			end
+		end
+		return listed
+	end
+
+	local function runBag(limit, keepGoing)
+		if bag.busy then return nil end
+		bag.busy = true
+		local ok, listed, reason = pcall(listBag, limit, keepGoing)
+		bag.busy = false
+		if not ok then
+			warn("[Sniper] Inventory sell error:", listed)
+			return 0, "error, see F9"
+		end
+		return listed, reason
+	end
+
+	SellTab:Paragraph({
+		Title = "Sell From Inventory",
+		Desc = ("Pick items, set a price, then list them. Max %d listings at once."):format(MAX_LISTINGS),
+	})
+
+	local BagDropdown = SellTab:Dropdown({
+		Title = "Items",
+		Desc = "Press Refresh Items if your bag changed",
+		Values = bagLabels(),
+		Value = {},
+		Multi = true,
+		AllowNone = true,
+		SearchBarEnabled = true,
+		Callback = function(options)
+			local set = {}
+			for _, option in type(options) == "table" and options or { options } do
+				local label = optionName(option)
+				local key = label and labelToKey[label]
+				if key then set[key] = true end
+			end
+			bag.selected = set
+		end,
+	})
+
+	SellTab:Button({
+		Title = "Refresh Items",
+		Desc = "Reloads your bag and clears the selection",
+		Callback = function()
+			BagDropdown:Refresh(bagLabels())
+			pcall(function() BagDropdown:Select({}) end)
+			bag.selected = {}
+		end,
+	})
+
+	numberInput(SellTab, "Price Each", "In " .. CURRENCY .. ", minimum " .. MIN_PRICE, "", MIN_PRICE, function(n)
+		bag.price = math.floor(n)
+	end)
+
+	numberInput(SellTab, "How Many", "Most to list per button press", bag.count, 1, function(n)
+		bag.count = math.floor(n)
+	end)
+
+	SellTab:Button({
+		Title = "List Selected",
+		Desc = "Lists the selected items at Price Each",
+		Callback = function()
+			if not next(bag.selected) then notify("Pick at least one item first.") return end
+			if not bag.price then notify("Set Price Each first.") return end
+			task.spawn(function()
+				local listed, reason = runBag(bag.count, function() return true end)
+				if not listed then notify("Already listing, wait a moment.") return end
+				notify(("Listed %d%s"):format(listed, reason and (", " .. reason) or ""))
+			end)
+		end,
+	})
+
+	SellTab:Toggle({
+		Title = "Auto List Selected",
+		Desc = "Lists ALL selected items, refilling slots as they sell",
+		Value = false,
+		Callback = function(on)
+			bag.auto = on
+			if on and not (bag.price and next(bag.selected)) then
+				notify("Waiting for you to pick items and set a price.")
+			end
+		end,
+	})
+
+	task.spawn(function()
+		while alive() do
+			if bag.auto and bag.price and next(bag.selected) then
+				runBag(math.huge, function() return bag.auto and next(bag.selected) ~= nil end)
+				task.wait(15)
+			else
+				task.wait(1)
+			end
+		end
+	end)
+
+	-- 11. Auto Relist
 	local function relist(listing)
 		local item = listing.Item
 		local kind = item.Kind
@@ -420,6 +624,7 @@ return function(ctx)
 		end
 
 		claimed[handle] = true
+		recentlyListed[handle] = os.clock()
 		local r
 		for _ = 1, 6 do
 			r = ask("sell", handle, kind, listing.Currency or CURRENCY, listing.Price)
@@ -453,8 +658,17 @@ return function(ctx)
 		end
 	end)
 
-	-- 11. Auto Buy
+	-- 12. Auto Buy (fast)
+	local MIN_GAP = 0.2 -- 5 scans/s, leaves room for buys under the 6/s limit
+	local MAX_GAP = 1.5 -- slowest, when the market keeps saying busy
+	local MAX_IN_FLIGHT = 3 -- scans waiting for a reply at once
+	local BUY_TRIES = 6 -- quick retries when a buy gets "busy"
+
 	local tried = {}
+	local gap = MIN_GAP -- adjusts itself
+	local inFlight = 0
+	local lastBackoff = 0
+	local buying, buyStart = 0, 0
 
 	local function wanted(e, kind)
 		local k = settings.kinds[kind]
@@ -482,10 +696,14 @@ return function(ctx)
 
 				tried[e.Id] = true
 				local before = itemTools(kind)
-				local r = ask("buy", e.Id, CURRENCY, e.Price)
+				local r
+				for _ = 1, BUY_TRIES do
+					r = ask("buy", e.Id, CURRENCY, e.Price)
+					if not isBusy(r) or not (alive() and settings.on) then break end
+					task.wait(0.2)
+				end
 				if isBusy(r) then
-					tried[e.Id] = nil -- "wait", not "no": try again next round
-					task.wait(1.2)
+					tried[e.Id] = nil -- still busy: try again on a later scan
 					return
 				end
 
@@ -501,44 +719,115 @@ return function(ctx)
 		end
 	end
 
-	local function scanCategory(kind, cat)
-		local list = ask("list", kind, CURRENCY, cat, 1) -- page 1 = cheapest
-		if list and list.code == "Later" then
-			setStatus("Market is busy, waiting...")
-			task.wait(1.2)
-		elseif list and list.ok and type(list.entries) == "table" then
-			local matches = 0
-			for _, e in list.entries do
-				if wanted(e, kind) then matches += 1 end
-			end
-			setStatus(("Watching | %s %s | %s: %d match"):format(amount(balance()), CURRENCY, cat, matches))
-			buyFrom(list.entries, kind)
+	local function backOff()
+		if os.clock() - lastBackoff < 0.5 then return end -- one slowdown per burst
+		lastBackoff = os.clock()
+		gap = math.min(MAX_GAP, gap * 1.5)
+	end
+
+	local function scan(kind, cat)
+		inFlight += 1
+		local released = false
+		local function release()
+			if released then return end
+			released = true
+			inFlight -= 1
 		end
-		task.wait(0.6) -- raise this if the market answers "busy" often
+		task.delay(5, release) -- a lost reply can't block scanning
+
+		local list = ask("list", kind, CURRENCY, cat, 1) -- page 1 = cheapest
+		release()
+
+		if list and list.ok and type(list.entries) == "table" then
+			gap = math.max(MIN_GAP, gap * 0.97)
+			setStatus(("Watching | %s %s | %s | every %.2fs"):format(amount(balance()), CURRENCY, cat, gap))
+			buying += 1
+			buyStart = os.clock()
+			local ok, err = pcall(buyFrom, list.entries, kind)
+			buying -= 1
+			if not ok then warn("[Sniper] Buy error:", err) end
+		else
+			backOff()
+			if list and list.code == "Later" then setStatus("Market is busy, slowing down...") end
+		end
+	end
+
+	local function activeTargets()
+		local targets = {}
+		for _, kind in KINDS do
+			local k = settings.kinds[kind]
+			if k.on then
+				for _, cat in CATS[kind] do
+					if k.cats[cat] then table.insert(targets, { kind = kind, cat = cat }) end
+				end
+			end
+		end
+		return targets
 	end
 
 	task.spawn(function()
+		local index = 0
 		while alive() do
-			if settings.on then
-				local watching = false
-				for _, kind in KINDS do
-					for _, cat in CATS[kind] do
-						if not (alive() and settings.on) then break end
-						local k = settings.kinds[kind]
-						if k.on and k.cats[cat] then
-							watching = true
-							scanCategory(kind, cat)
-						end
-					end
-				end
-				if not watching then
-					if settings.on then setStatus("Nothing to buy: turn on a kind and pick something in its list") end
-					task.wait(0.5)
-				end
-			else
+			if not settings.on then
 				setStatus("Off")
-				task.wait(0.5)
+				task.wait(0.25)
+				continue
 			end
+
+			local targets = activeTargets()
+			if #targets == 0 then
+				setStatus("Nothing to buy: turn on a kind and pick something in its list")
+				task.wait(0.25)
+				continue
+			end
+
+			-- buys go first: scanning pauses while one is being sent
+			local buyActive = buying > 0 and os.clock() - buyStart < 3
+			if inFlight < MAX_IN_FLIGHT and not buyActive then
+				index = index % #targets + 1
+				local target = targets[index]
+				task.spawn(scan, target.kind, target.cat)
+				task.wait(gap)
+			else
+				task.wait()
+			end
+		end
+	end)
+
+	-- 13. Upgrades Tab
+	local MAX_INCUBATORS = type(Config.IncubatorPrices) == "table" and #Config.IncubatorPrices or 0
+	if MAX_INCUBATORS == 0 then MAX_INCUBATORS = 4 end
+	local upgrades = { train = false, incubators = false }
+
+	local UpgradesTab = Window:Tab({ Title = "Upgrades", Icon = "trending-up" })
+
+	UpgradesTab:Toggle({
+		Title = "Auto Upgrade Train",
+		Desc = TrainUpgrade and "Tries to upgrade the train every second" or "TrainUpgrade remote not found",
+		Value = false,
+		Callback = function(on) upgrades.train = on end,
+	})
+
+	UpgradesTab:Toggle({
+		Title = "Auto Upgrade Incubators",
+		Desc = UpgradeIncubator and ("Upgrades incubators 1 to " .. MAX_INCUBATORS) or "UpgradeIncubator remote not found",
+		Value = false,
+		Callback = function(on) upgrades.incubators = on end,
+	})
+
+	task.spawn(function()
+		while alive() do
+			if upgrades.train and TrainUpgrade then
+				TrainUpgrade:FireServer()
+			end
+			if upgrades.incubators and UpgradeIncubator then
+				for i = 1, MAX_INCUBATORS do
+					if not (alive() and upgrades.incubators) then break end
+					UpgradeIncubator:FireServer(i)
+					task.wait(0.25)
+				end
+			end
+			task.wait(1)
 		end
 	end)
 end
