@@ -5,6 +5,9 @@ return function(ctx)
 
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
+	-- Coloured status and history. Set to false if you see raw <font> tags
+	local RICH_TEXT = true
+
 	-- 1. Game Modules
 	local EggGame = ReplicatedStorage:WaitForChild("EggGame", 15)
 	local Remotes = EggGame and EggGame:WaitForChild("Remotes", 15)
@@ -71,6 +74,9 @@ return function(ctx)
 		markupAdd = 5,
 		autoRelist = false,
 		relistEvery = 10, -- minutes
+		smart = false,
+		minProfit = 15, -- % left after fees
+		reserve = 0, -- never spend below this balance
 	}
 
 	-- 3. Helpers
@@ -132,19 +138,25 @@ return function(ctx)
 	end
 
 	-- 4. UI Helpers
+	local GREY, GREEN, AMBER = "#7a7a8c", "#5fd68a", "#f0b450"
+
+	local function colored(str, hex)
+		return RICH_TEXT and ('<font color="%s">%s</font>'):format(hex, str) or str
+	end
+
+	local function invalid(title)
+		WindUI:Notify({ Title = "Invalid number", Content = title .. " was not changed.", Duration = 3 })
+	end
+
 	local function numberInput(tab, title, desc, value, minimum, onChange)
-		tab:Input({
+		return tab:Input({
 			Title = title,
 			Desc = desc,
 			Value = tostring(value),
 			Placeholder = "e.g. 50, 2.5K, 1M",
 			Callback = function(raw)
 				local n = parseNumber(raw)
-				if n and n >= minimum then
-					onChange(n)
-				else
-					WindUI:Notify({ Title = "Invalid number", Content = title .. " was not changed.", Duration = 3 })
-				end
+				if n and n >= minimum then onChange(n) else invalid(title) end
 			end,
 		})
 	end
@@ -177,6 +189,47 @@ return function(ctx)
 		})
 	end
 
+	-- A number plus a suffix picked from a list. Typing the suffix (2.5M) works too
+	local function suffixInput(tab, title, desc, onChange)
+		local raw, multiplier = "0", 1
+		local function apply()
+			local n = parseNumber(raw)
+			if not n then return false end
+			onChange(raw:find("%a") and n or n * multiplier)
+			return true
+		end
+
+		tab:Input({
+			Title = title,
+			Desc = desc,
+			Value = "0",
+			Placeholder = "e.g. 2.5",
+			Callback = function(value)
+				local previous = raw
+				raw = tostring(value)
+				if not apply() then
+					raw = previous
+					invalid(title)
+				end
+			end,
+		})
+
+		local values = { "None" }
+		for _, sfx in SUFFIXES do table.insert(values, sfx) end
+		tab:Dropdown({
+			Title = title .. " Suffix",
+			Desc = "Multiplies the number above (ignored if you typed a suffix)",
+			Values = values,
+			Value = "None",
+			SearchBarEnabled = true,
+			Callback = function(option)
+				local name = optionName(option)
+				multiplier = name and SUFFIX[name:lower()] or 1
+				apply()
+			end,
+		})
+	end
+
 	-- Updates a paragraph only when its text changes
 	local function statusSetter(paragraph, current)
 		return function(str)
@@ -189,7 +242,18 @@ return function(ctx)
 	-- 5. Sniper Tab
 	local SniperTab = Window:Tab({ Title = "Market Sniper", Icon = "crosshair" })
 
-	local setStatus = statusSetter(SniperTab:Paragraph({ Title = "Status", Desc = "Off" }), "Off")
+	-- Dot: green while watching, amber when busy or short on points, grey when off
+	local setStatusText = statusSetter(SniperTab:Paragraph({ Title = "Status", Desc = "Off" }), "Off")
+	local function setStatus(str)
+		local dot = GREY
+		if str:find("^Watching") then
+			dot = GREEN
+		elseif str:find("busy") or str:find("Not enough") or str:find("Nothing") then
+			dot = AMBER
+		end
+		setStatusText(colored("●", dot) .. " " .. str)
+	end
+	setStatus("Off")
 
 	SniperTab:Toggle({
 		Title = "Auto Buy",
@@ -198,13 +262,56 @@ return function(ctx)
 		Callback = function(on) settings.on = on end,
 	})
 
+	SniperTab:Toggle({
+		Title = "Smart Deals",
+		Desc = "Only buys items priced well below similar listings",
+		Value = settings.smart,
+		Callback = function(on) settings.smart = on end,
+	})
+
+	numberInput(SniperTab, "Min Profit %", "Smart Deals only: profit left after fees", settings.minProfit, 0, function(n)
+		settings.minProfit = n
+	end)
+
+	numberInput(SniperTab, "Keep Balance", CURRENCY .. " the sniper will never spend", settings.reserve, 0, function(n)
+		settings.reserve = n
+	end)
+
+	-- Which kinds are being bought, and how much is ticked in each
+	local setBuying = statusSetter(SniperTab:Paragraph({ Title = "Buying", Desc = "Nothing" }), "Nothing")
+	local function count(set)
+		local n = 0
+		for _ in set do n += 1 end
+		return n
+	end
+	local function refreshBuying()
+		local parts = {}
+		for _, kind in KINDS do
+			local k = settings.kinds[kind]
+			if k.on then
+				local muts = count(k.muts)
+				table.insert(parts, ("%s (%d ticked%s)"):format(
+					KIND_INFO[kind].Title, count(k.cats), muts > 0 and (", " .. muts .. " mutations") or ""
+				))
+			end
+		end
+		setBuying(#parts > 0 and table.concat(parts, ", ") or "Nothing")
+	end
+	refreshBuying()
+
+	-- Every buy try and every sell, newest on top
 	local setHistory = statusSetter(SniperTab:Paragraph({ Title = "History", Desc = "Nothing yet" }), "Nothing yet")
 	local historyLines = {}
-	local HISTORY_MAX = 15
+	local HISTORY_MAX = 50
+	local WORD_COLOR = {
+		Bought = GREEN, Listed = "#8b70ff", Relisted = "#8b70ff", Missed = GREY, Failed = "#e06c6c",
+	}
 	local function history(word, name, price, note)
-		local line = ("%s  %s  %s"):format(os.date("%H:%M"), word, name)
-		if price then line ..= "  " .. amount(price) end
-		if note then line ..= "  (" .. note .. ")" end
+		local line = ("%s   %s   %s"):format(
+			colored(os.date("%H:%M"), "#73737d"), colored(word, WORD_COLOR[word] or "#ebebf0"), name
+		)
+		local extra = (price and amount(price) or "") .. (note and ("   " .. note) or "")
+		if extra ~= "" then line ..= "   " .. colored(extra, "#73737d") end
 		table.insert(historyLines, 1, line)
 		historyLines[HISTORY_MAX + 1] = nil
 		setHistory(table.concat(historyLines, "\n"))
@@ -220,20 +327,11 @@ return function(ctx)
 			Title = "Buy " .. info.Title,
 			Desc = "Include " .. info.Title:lower() .. " when Auto Buy is on",
 			Value = k.on,
-			Callback = function(on) k.on = on end,
+			Callback = function(on)
+				k.on = on
+				refreshBuying()
+			end,
 		})
-
-		numberInput(Tab, "Max Price", "Most you pay for one, in " .. CURRENCY, k.maxPrice, 0, function(n)
-			k.maxPrice = n
-		end)
-
-		if kind == "Pet" then
-			numberInput(Tab, "Min Income", "Least $/s, suffixes work (2.5M, 1Qa)", k.minIncome, 0, function(n)
-				k.minIncome = n
-			end)
-		end
-
-		multiDropdown(Tab, info.List, "What to watch", CATS[kind], k.cats, function(set) k.cats = set end)
 
 		Tab:Toggle({
 			Title = "Only Mutated",
@@ -242,8 +340,22 @@ return function(ctx)
 			Callback = function(on) k.mutatedOnly = on end,
 		})
 
+		numberInput(Tab, "Max Price", "Most you pay for one, in " .. CURRENCY, k.maxPrice, 0, function(n)
+			k.maxPrice = n
+		end)
+
+		if kind == "Pet" then
+			suffixInput(Tab, "Min Income", "Least $/s a pet must make", function(n) k.minIncome = n end)
+		end
+
+		multiDropdown(Tab, info.List, "What to watch", CATS[kind], k.cats, function(set)
+			k.cats = set
+			refreshBuying()
+		end)
+
 		multiDropdown(Tab, "Mutations", "Needs at least one of these (none = any)", MUTATIONS, k.muts, function(set)
 			k.muts = set
+			refreshBuying()
 		end)
 	end
 
@@ -259,22 +371,50 @@ return function(ctx)
 		Callback = function(on) settings.autoSell = on end,
 	})
 
+	local MARKUP = {
+		pct = { Title = "Markup %", Desc = "Percent added on top of what you paid", Key = "markupPct" },
+		add = { Title = "Markup Amount", Desc = CURRENCY .. " added on top of what you paid", Key = "markupAdd" },
+	}
+	local MarkupInput
+
 	SellTab:Dropdown({
 		Title = "Markup Type",
 		Values = { "Percent", "Flat Amount" },
 		Value = "Percent",
 		Callback = function(option)
 			settings.markupMode = optionName(option) == "Flat Amount" and "add" or "pct"
+			if not MarkupInput then return end
+			local info = MARKUP[settings.markupMode]
+			pcall(function()
+				MarkupInput:SetTitle(info.Title)
+				MarkupInput:SetDesc(info.Desc)
+				MarkupInput:Set(tostring(settings[info.Key]))
+			end)
 		end,
 	})
 
-	numberInput(SellTab, "Markup %", "Used when type is Percent", settings.markupPct, 0, function(n)
-		settings.markupPct = n
-	end)
+	MarkupInput = SellTab:Input({
+		Title = MARKUP.pct.Title,
+		Desc = MARKUP.pct.Desc,
+		Value = tostring(settings.markupPct),
+		Placeholder = "e.g. 20, 2.5K",
+		Callback = function(raw)
+			local info = MARKUP[settings.markupMode]
+			local n = parseNumber(raw)
+			if n and n >= 0 then settings[info.Key] = n else invalid(info.Title) end
+		end,
+	})
 
-	numberInput(SellTab, "Markup Amount", "Used when type is Flat Amount", settings.markupAdd, 0, function(n)
-		settings.markupAdd = n
-	end)
+	local listFee = tonumber(MarketCfg.ListFee) or 0
+	local tax = tonumber(MarketCfg.Tax) or 0
+	SellTab:Paragraph({
+		Title = "Market Fees",
+		Desc = ("Game takes %g%% + %g%%. Mark up at least %d%% to break even."):format(
+			listFee * 100,
+			tax * 100,
+			math.ceil((1 / (1 - listFee - tax) - 1) * 100)
+		),
+	})
 
 	SellTab:Toggle({
 		Title = "Auto Relist",
@@ -286,14 +426,6 @@ return function(ctx)
 	numberInput(SellTab, "Relist Every", "Minutes between rounds (minimum 1)", settings.relistEvery, 1, function(n)
 		settings.relistEvery = n
 	end)
-
-	SellTab:Paragraph({
-		Title = "Market Fees",
-		Desc = ("Game takes %g%% + %g%%"):format(
-			(tonumber(MarketCfg.ListFee) or 0) * 100,
-			(tonumber(MarketCfg.Tax) or 0) * 100
-		),
-	})
 
 	-- 8. Inventory
 	local function sellPrice(paid)
@@ -370,7 +502,7 @@ return function(ctx)
 
 	local function sellPending()
 		if #pending == 0 then
-			setSell("Nothing to sell: no items bought since the script started")
+			setSell("Nothing to sell: no items waiting from this session")
 			return
 		end
 
@@ -449,7 +581,7 @@ return function(ctx)
 		end
 
 		local handle
-		for _ = 1, 60 do
+		for _ = 1, 60 do -- it can come back late, like after a buy
 			for h, tool in itemTools(kind) do
 				if not before[h] and sameItem(kind, tool, item, true) then
 					handle = h
@@ -465,7 +597,12 @@ return function(ctx)
 		end
 
 		claimed[handle] = true
-		local r = askFirst("sell", handle, kind, listing.Currency or CURRENCY, listing.Price)
+		local r
+		for _ = 1, 4 do
+			r = askFirst("sell", handle, kind, listing.Currency or CURRENCY, listing.Price)
+			if not isBusy(r) then break end
+			task.wait(1.5)
+		end
 		if r and r.ok then
 			history("Relisted", name, listing.Price)
 		else
@@ -521,36 +658,79 @@ return function(ctx)
 		return kind ~= "Pet" or income(e) >= k.minIncome
 	end
 
-	local function buyFrom(entries, kind)
+	-- Pets compare by income, eggs and fruits by the same mutations
+	local function sameOrBetter(other, e, kind)
+		if kind == "Pet" then return income(other) >= income(e) end
+		return (other.Mutation or "Normal") == (e.Mutation or "Normal")
+			and (tonumber(other.Giant) or 0) >= (tonumber(e.Giant) or 0)
+	end
+
+	-- Cheapest listing that's as good or better. If none is on this page,
+	-- the page's highest price is used as a safe low guess
+	local function fairPrice(e, entries, kind)
+		local fair, highest
+		for _, other in entries do
+			local price = tonumber(other.Price)
+			if price and other.Id ~= e.Id and not tried[other.Id] then
+				highest = math.max(highest or 0, price)
+				if sameOrBetter(other, e, kind) then fair = math.min(fair or math.huge, price) end
+			end
+		end
+		return fair or highest
+	end
+
+	local function pickDeals(entries, kind)
+		local picks = {}
 		for _, e in entries do
-			if not (alive() and settings.on and settings.kinds[kind].on) then return end
 			if wanted(e, kind) then
-				if balance() < e.Price then
-					setStatus("Not enough " .. CURRENCY .. " for " .. tostring(e.Name))
-					return -- sorted by price, the rest costs more
+				local profit
+				if settings.smart then
+					local fair = fairPrice(e, entries, kind)
+					profit = fair and (fair * (1 - listFee - tax) - e.Price) / e.Price * 100
 				end
+				if not settings.smart or (profit and profit >= settings.minProfit) then
+					table.insert(picks, { e = e, profit = profit })
+				end
+			end
+		end
+		if settings.smart then
+			table.sort(picks, function(a, b) return (a.profit or 0) > (b.profit or 0) end)
+		end
+		return picks
+	end
 
-				tried[e.Id] = true
-				local before = itemTools(kind)
-				local r
-				for _ = 1, BUY_TRIES do
-					r = ask("buy", e.Id, CURRENCY, e.Price)
-					if not isBusy(r) or not (alive() and settings.on) then break end
-					task.wait(0.2)
-				end
-				if isBusy(r) then
-					tried[e.Id] = nil -- still busy: try again on a later scan
-					return
-				end
+	local function buyFrom(entries, kind)
+		for _, pick in pickDeals(entries, kind) do
+			local e = pick.e
+			if not (alive() and settings.on and settings.kinds[kind].on) then return end
+			if not wanted(e, kind) then continue end
+			if balance() - settings.reserve < e.Price then
+				setStatus("Not enough " .. CURRENCY .. " for " .. tostring(e.Name))
+				continue
+			end
 
-				local name = itemName(e.Name, e.Mutation)
-				if r and r.ok and r.code ~= "Refunded" then
-					history("Bought", name, e.Price, kind == "Pet" and (money(income(e)) .. "/s") or kind)
-					-- queued even with Auto Sell off, so turning it on later still sells it
-					table.insert(pending, { e = e, kind = kind, before = before, at = os.clock() })
-				else
-					history("Missed", name, e.Price, why(r))
-				end
+			tried[e.Id] = true
+			local before = itemTools(kind)
+			local r
+			for _ = 1, BUY_TRIES do
+				r = ask("buy", e.Id, CURRENCY, e.Price)
+				if not isBusy(r) or not (alive() and settings.on) then break end
+				task.wait(0.2)
+			end
+			if isBusy(r) then
+				tried[e.Id] = nil -- still busy: try again on a later scan
+				return
+			end
+
+			local name = itemName(e.Name, e.Mutation)
+			if r and r.ok and r.code ~= "Refunded" then
+				local note = kind == "Pet" and (money(income(e)) .. "/s") or kind
+				if pick.profit then note ..= ("   est. +%d%%"):format(math.floor(pick.profit)) end
+				history("Bought", name, e.Price, note)
+				-- queued even with Auto Sell off, so turning it on later still sells it
+				table.insert(pending, { e = e, kind = kind, before = before, at = os.clock() })
+			else
+				history("Missed", name, e.Price, why(r))
 			end
 		end
 	end
@@ -576,7 +756,10 @@ return function(ctx)
 
 		if list and list.ok and type(list.entries) == "table" then
 			gap = math.max(MIN_GAP, gap * 0.97)
-			setStatus(("Watching | %s %s | %s | every %.2fs"):format(amount(balance()), CURRENCY, cat, gap))
+			local matches = #pickDeals(list.entries, kind)
+			setStatus(("Watching | %s %s | %s: %d fit your filters | every %.2fs"):format(
+				amount(balance()), CURRENCY, cat, matches, gap
+			))
 			buying += 1
 			buyStart = os.clock()
 			local ok, err = pcall(buyFrom, list.entries, kind)
@@ -666,4 +849,17 @@ return function(ctx)
 			task.wait(1)
 		end
 	end)
+
+	-- 13. Self-checks: number reading and sell price
+	assert(parseNumber("2.5k") == 2500 and parseNumber("1T") == 1e12 and parseNumber("1Qi") == 1e18
+		and math.abs(parseNumber("2Tg") / 2e93 - 1) < 1e-9 and parseNumber("abc") == nil, "parseNumber broken")
+	do -- 100 paid: +20% = 120, +5 = 105
+		local mode, pct, add = settings.markupMode, settings.markupPct, settings.markupAdd
+		settings.markupPct, settings.markupAdd = 20, 5
+		settings.markupMode = "pct"
+		assert(sellPrice(100) == 120, "sellPrice % broken")
+		settings.markupMode = "add"
+		assert(sellPrice(100) == 105, "sellPrice + broken")
+		settings.markupMode, settings.markupPct, settings.markupAdd = mode, pct, add
+	end
 end
