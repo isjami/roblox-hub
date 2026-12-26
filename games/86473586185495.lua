@@ -143,11 +143,13 @@ return function(ctx)
 	end
 
 	local WHY = {
-		Gone = "taken", PriceUp = "price up", Later = "busy", Poor = "no " .. CURRENCY,
+		Gone = "taken", PriceUp = "price up", Later = "busy", Poor = "no " .. CURRENCY, Busy = "busy",
 		Refunded = "refunded", Bad = "gone", Full = MAX_LISTINGS .. " listings max", Pending = "busy",
 	}
 	local function why(r) return r and (WHY[r.code] or tostring(r.code)) or "no answer" end
-	local function isBusy(r) return r ~= nil and (r.code == "Later" or r.code == "Pending") end
+	local function isBusy(r)
+		return r ~= nil and (r.code == "Later" or r.code == "Pending" or r.code == "Busy")
+	end
 
 	-- "Shiny+Wet+Gold Qilin" -> "Qilin +3"
 	local function itemName(name, mutation)
@@ -425,7 +427,7 @@ return function(ctx)
 
 	SellTab:Toggle({
 		Title = "Smart Price",
-		Desc = "Matches the cheapest listing that's as good or better, otherwise uses your markup",
+		Desc = "Uses the going price and learns from how fast things sell, otherwise your markup",
 		Value = settings.smartSell,
 		Callback = function(on) settings.smartSell = on end,
 	})
@@ -662,12 +664,14 @@ return function(ctx)
 		return goingPrice(similar, all)
 	end
 
+	-- Seconds since a listing went up
+	local function ageOf(e) return os.time() - ((tonumber(e.EndsAt) or 0) - DURATION) end
+
 	-- True when the 5 cheapest listings are typically under 10 minutes old
 	local function sellsFast(entries)
 		local ages = {}
 		for i = 1, math.min(5, #entries) do
-			local ends = tonumber(entries[i].EndsAt)
-			if ends then table.insert(ages, os.time() - (ends - DURATION)) end
+			if tonumber(entries[i].EndsAt) then table.insert(ages, ageOf(entries[i])) end
 		end
 		table.sort(ages)
 		return #ages > 0 and ages[math.ceil(#ages / 2)] < 600
@@ -816,7 +820,7 @@ return function(ctx)
 			("Bought but not sold: %d, cost %s"):format(#s.held, amount(s.heldCost)),
 		}
 		if s.own > 0 then
-			table.insert(lines, "Your own items sold: +" .. amount(math.round(s.own)))
+			table.insert(lines, "Other sales: +" .. amount(math.round(s.own)))
 		end
 		setProfit(table.concat(lines, "\n"))
 
@@ -909,10 +913,46 @@ return function(ctx)
 		return r
 	end
 
+	-- Learns prices from how fast things sell, separately for each rarity
+	local FAST_SALE, SLOW_SALE = 60, 300 -- seconds
+	local boost, listedAt, seenSales = {}, {}, {}
+	local function boostKey(kind, e) return kind .. "|" .. tostring(kind == "Pet" and e.Tier or e.Name) end
+	local function nudge(key, factor)
+		boost[key] = math.clamp((boost[key] or 1) * factor, 0.85, 1.5)
+	end
+
+	local function rememberListing(p)
+		if p.relist then return end
+		local key = itemKey(p.kind, p.e)
+		listedAt[key] = listedAt[key] or {}
+		table.insert(listedAt[key], { at = os.time(), group = boostKey(p.kind, p.e) })
+	end
+
+	local function learnFromSales(mine)
+		for _, t in mine and mine.history or {} do
+			local key = itemKey(t.Kind, t)
+			local id = key .. tostring(t.At)
+			if t.What == "Sold" and not seenSales[id] then
+				seenSales[id] = true
+				local listing = listedAt[key] and table.remove(listedAt[key], 1)
+				if listing and t.At - listing.at < FAST_SALE then nudge(listing.group, 1.05) end
+			end
+		end
+		for _, list in listedAt do
+			for _, listing in list do
+				if not listing.slow and os.time() - listing.at > SLOW_SALE then
+					listing.slow = true
+					nudge(listing.group, 0.95)
+				end
+			end
+		end
+	end
+
 	local function refreshMine()
 		lastMine = os.clock()
 		local mine = askFirst("mine", true)
 		updateProfit(mine)
+		learnFromSales(mine)
 		return mine
 	end
 
@@ -962,7 +1002,8 @@ return function(ctx)
 			p.market = deepWorth(p.kind, p.e) or worth(p.kind, p.e)
 			p.marketAt = os.clock()
 		end
-		local price = settings.smartSell and p.market and clampPrice(p.market) or sellPrice(p.e.Price)
+		local price = settings.smartSell and p.market
+			and clampPrice(p.market * (boost[boostKey(p.kind, p.e)] or 1)) or sellPrice(p.e.Price)
 		return math.max(price, breakEven(p.e.Price))
 	end
 
@@ -1032,6 +1073,7 @@ return function(ctx)
 					local r = askFirst("sell", handle, p.kind, CURRENCY, price)
 					if r and r.ok then
 						claimed[handle] = os.clock()
+						rememberListing(p)
 						finished = true
 						history(p.relist and "Relisted" or "Listed", name, price, not p.relist and ("paid " .. amount(p.e.Price)) or nil)
 					elseif r and r.code == "Full" then
@@ -1164,7 +1206,7 @@ return function(ctx)
 		local before = itemTools(item.Kind)
 		local c = askFirst("cancel", listing.Id)
 		if c and c.code == "Sold" then return end
-		if c and c.code == "Later" then return end -- not cancelled, next round tries again
+		if c and (c.code == "Later" or c.code == "Busy") then return end -- not cancelled, next round tries again
 
 		if c and c.code ~= "Returned" and c.code ~= "Pending" then
 			history("Failed", itemName(item.Name, item.Mutation), listing.Price, "relist: " .. why(c))
@@ -1206,7 +1248,8 @@ return function(ctx)
 	local MIN_GAP = 0.2 -- 5 scans/s, leaves room for buys under the 6/s limit
 	local MAX_GAP = 1.5 -- slowest, when the market keeps saying busy
 	local MAX_IN_FLIGHT = 3 -- scans waiting for a reply at once
-	local BUY_TRIES = 6 -- quick retries when a buy gets "busy"
+	local BUY_TRIES = 6 -- quick retries when the market is busy
+	local BUSY_TRIES = 3 -- fewer when this one listing is busy
 
 	local tried = {}
 	local gap = MIN_GAP -- adjusts itself
@@ -1248,14 +1291,34 @@ return function(ctx)
 		return profit, demand
 	end
 
+	-- Learns how often we win, by how old the listing is
+	local AGE_NAMES = { "0-3s", "4-8s", "9-15s", "16-30s", "over 30s" }
+	local luck, decided = {}, {}
+	for i in AGE_NAMES do luck[i] = { wins = 0, tries = 0 } end
+	local function luckFor(age)
+		return luck[age <= 3 and 1 or age <= 8 and 2 or age <= 15 and 3 or age <= 30 and 4 or 5]
+	end
+	local function winRate(e)
+		local l = luckFor(ageOf(e))
+		return (l.wins + 1) / (l.tries + 5)
+	end
+	-- skips ages we almost never win, but still tests 1 in 10
+	local function worthTrying(e)
+		if decided[e.Id] == nil then
+			local l = luckFor(ageOf(e))
+			decided[e.Id] = l.tries < 20 or l.wins / l.tries >= 0.03 or math.random() < 0.1
+		end
+		return decided[e.Id]
+	end
+
 	local function pickDeals(entries, kind)
 		local picks = {}
 		for _, e in entries do
 			if wanted(e, kind) then
 				if settings.smart then
 					local profit, demand = judge(e, entries, kind)
-					if profit then
-						local score = profit * (1 + math.min(demand, 10) / 10) -- fast sellers first
+					if profit and worthTrying(e) then
+						local score = profit / 100 * e.Price * winRate(e) -- Points we can expect
 						table.insert(picks, { e = e, profit = profit, demand = demand, score = score })
 					end
 				else
@@ -1287,10 +1350,12 @@ return function(ctx)
 			committed += e.Price
 			buyingKey[key] = (buyingKey[key] or 0) + 1
 			local before = itemTools(kind)
+			local age = ageOf(e)
 			local r
-			for _ = 1, BUY_TRIES do
+			for try = 1, BUY_TRIES do
 				r = ask("buy", e.Id, CURRENCY, e.Price)
 				if not isBusy(r) or not (alive() and settings.on) then break end
+				if r.code == "Busy" and try >= BUSY_TRIES then break end
 				task.wait(0.2)
 			end
 			buyingKey[key] -= 1
@@ -1300,6 +1365,11 @@ return function(ctx)
 				task.delay(1, function() committed -= e.Price end) -- until your balance updates
 			else
 				committed -= e.Price
+			end
+			if success or (r and (r.code == "Gone" or r.code == "Refunded" or r.code == "Busy")) then
+				local l = luckFor(age)
+				l.tries += 1
+				if success then l.wins += 1 end
 			end
 
 			local name = itemName(e.Name, e.Mutation)
@@ -1312,7 +1382,7 @@ return function(ctx)
 				if pick.profit then
 					note ..= ("   est. +%d%%, %d recent sales"):format(math.floor(pick.profit), pick.demand)
 				end
-				history("Bought", name, e.Price, note)
+				history("Bought", name, e.Price, note .. "   " .. age .. "s old")
 			elseif r and r.code == "Later" then
 				tried[e.Id] = nil -- never got through: try again on a later scan
 				return tooPoor
@@ -1324,7 +1394,7 @@ return function(ctx)
 				if r.code == "Gone" or r.code == "Refunded" then
 					recordSale(kind, e, e.Id, e.Price, os.time())
 				end
-				history("Missed", name, e.Price, why(r))
+				history("Missed", name, e.Price, why(r) .. ", " .. age .. "s old")
 			end
 		end
 		return tooPoor
@@ -1337,7 +1407,7 @@ return function(ctx)
 	end
 
 	-- How often each page is worth checking, learned from how often it changes
-	local FASTEST, SLOWEST, NOTHING_CHEAP = 0.2, 3, 10 -- seconds
+	local FASTEST, SLOWEST, FAR_TOO_DEAR = 0.2, 3, 10 -- seconds
 	local schedule = {}
 	local function scheduleFor(kind, cat)
 		local key = kind .. "|" .. cat
@@ -1357,10 +1427,11 @@ return function(ctx)
 		local changed = page ~= s.page
 		s.page = page
 
-		if cheapest > settings.kinds[kind].maxPrice then
-			s.every = NOTHING_CHEAP
+		-- only pages far above Max Price are ignored: a steal can show up on any other
+		if cheapest > settings.kinds[kind].maxPrice * 3 then
+			s.every = FAR_TOO_DEAR
 		elseif changed then
-			s.every = s.every >= NOTHING_CHEAP and FASTEST or math.max(FASTEST, s.every * 0.6)
+			s.every = s.every >= FAR_TOO_DEAR and FASTEST or math.max(FASTEST, s.every * 0.6)
 		else
 			s.every = math.min(SLOWEST, s.every * 1.2)
 		end
@@ -1381,7 +1452,7 @@ return function(ctx)
 
 		if not (list and list.ok and type(list.entries) == "table") then
 			backOff()
-			if list and list.code == "Later" then setStatus("Market is busy, slowing down...") end
+			if isBusy(list) then setStatus("Market is busy, slowing down...") end
 			return
 		end
 
@@ -1540,6 +1611,14 @@ return function(ctx)
 			}
 			local function section(title) table.insert(out, "\n== " .. title .. " ==") end
 
+			section("WIN RATE BY LISTING AGE")
+			for i, name in AGE_NAMES do
+				table.insert(out, ("%s: won %d of %d"):format(name, luck[i].wins, luck[i].tries))
+			end
+
+			section("LEARNED PRICES")
+			for key, factor in boost do table.insert(out, ("%s x%.2f"):format(key, factor)) end
+
 			section("HISTORY BOX")
 			for _, line in historyLines do table.insert(out, (line:gsub("<[^>]->", ""))) end
 
@@ -1604,7 +1683,7 @@ return function(ctx)
 					last = tonumber(r.pages) or 1
 					for _, e in r.entries do
 						table.insert(rows, {
-							earn = income(e), price = e.Price, age = (os.time() - (e.EndsAt - DURATION)) / 60,
+							earn = income(e), price = e.Price, age = ageOf(e) / 60,
 							name = ("%s [%s] giant %s"):format(e.Name, tostring(e.Mutation), tostring(e.Giant)),
 						})
 					end
@@ -1633,7 +1712,7 @@ return function(ctx)
 
 		ReportsTab:Button({
 			Title = "Copy Report",
-			Desc = "Settings, history, profit, listings, queue and errors",
+			Desc = "Settings, win rates, history, profit, listings, queue and errors",
 			Callback = function() runReport("Report", buildReport) end,
 		})
 
