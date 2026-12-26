@@ -76,11 +76,16 @@ return function(ctx)
 		},
 		smart = true,
 		minProfit = 15, -- % left after fees
+		minGain = 8, -- least profit per item, in Points
 		minDemand = 2, -- recent sales needed, unless the listings are fresh (0 = ignore demand)
 		maxHold = 2, -- most unsold copies of the same item
+		maxWaiting = 3, -- stop buying when this many are waiting for a slot
 		reserve = 0, -- never spend below this balance
+		keepIncome = 1e18, -- keep pets earning this much or more (1Qi, 0 = off)
+		keepMax = 36, -- most you'd pay for a pet to keep
 		autoSell = false,
 		smartSell = true, -- list at the going price instead of the markup
+		dropStuck = true, -- lower prices that don't sell while others wait
 		markupMode = "pct", -- "pct" = % on top of price paid, "add" = flat amount
 		markupPct = 20,
 		markupAdd = 5,
@@ -103,6 +108,15 @@ return function(ctx)
 		if not num then return nil end
 		if suffix == "" then return num end
 		return SUFFIX[suffix] and num * SUFFIX[suffix] or nil
+	end
+
+	-- 1e18 -> "1Qi", in a form parseNumber can read back
+	local function shortNumber(n)
+		for i = #SUFFIXES, 1, -1 do
+			local size = 10 ^ (3 * i)
+			if n >= size then return ("%g%s"):format(n / size, SUFFIXES[i]) end
+		end
+		return ("%g"):format(n)
 	end
 
 	local function format(fn, n)
@@ -137,6 +151,11 @@ return function(ctx)
 		return v or 0
 	end
 
+	-- Pets good enough to keep instead of sell
+	local function isKeeper(kind, e)
+		return kind == "Pet" and settings.keepIncome > 0 and income(e) >= settings.keepIncome
+	end
+
 	local function ask(...)
 		local ok, r = pcall(Market.InvokeServer, Market, ...)
 		return ok and type(r) == "table" and r or nil
@@ -145,11 +164,11 @@ return function(ctx)
 	local WHY = {
 		Gone = "taken", PriceUp = "price up", Later = "busy", Poor = "no " .. CURRENCY, Busy = "busy",
 		Refunded = "refunded", Bad = "gone", Full = MAX_LISTINGS .. " listings max", Pending = "busy",
+		Saving = "game is saving",
 	}
+	local BUSY = { Later = true, Pending = true, Busy = true, Saving = true } -- "wait", not "no"
 	local function why(r) return r and (WHY[r.code] or tostring(r.code)) or "no answer" end
-	local function isBusy(r)
-		return r ~= nil and (r.code == "Later" or r.code == "Pending" or r.code == "Busy")
-	end
+	local function isBusy(r) return r ~= nil and BUSY[r.code] == true end
 
 	-- "Shiny+Wet+Gold Qilin" -> "Qilin +3"
 	local function itemName(name, mutation)
@@ -288,7 +307,7 @@ return function(ctx)
 		local dot = GREY
 		if str:find("^Watching") then
 			dot = GREEN
-		elseif str:find("busy") or str:find("Not enough") or str:find("Nothing") then
+		elseif str:find("busy") or str:find("Not enough") or str:find("Nothing") or str:find("Paused") then
 			dot = AMBER
 		end
 		setStatusText(colored("●", dot) .. " " .. str)
@@ -313,12 +332,20 @@ return function(ctx)
 		settings.minProfit = n
 	end)
 
+	numberInput(SniperTab, "Min Profit Points", "Smart Deals: least " .. CURRENCY .. " to make per item", settings.minGain, 0, function(n)
+		settings.minGain = n
+	end)
+
 	numberInput(SniperTab, "Min Demand", "Smart Deals: sales in 24h, skipped if listings are fresh (0 = ignore)", settings.minDemand, 0, function(n)
 		settings.minDemand = n
 	end)
 
 	numberInput(SniperTab, "Max Unsold Copies", "Smart Deals: stop buying an item once you hold this many", settings.maxHold, 1, function(n)
 		settings.maxHold = n
+	end)
+
+	numberInput(SniperTab, "Max Waiting To Sell", "Stops buying when this many items have no slot", settings.maxWaiting, 1, function(n)
+		settings.maxWaiting = n
 	end)
 
 	numberInput(SniperTab, "Keep Balance", CURRENCY .. " the sniper will never spend", settings.reserve, 0, function(n)
@@ -356,7 +383,7 @@ return function(ctx)
 	local historyLines = {}
 	local HISTORY_MAX = 50
 	local WORD_COLOR = {
-		Bought = GREEN, Listed = "#8b70ff", Relisted = "#8b70ff", Missed = GREY, Failed = RED,
+		Bought = GREEN, Kept = AMBER, Listed = "#8b70ff", Relisted = "#8b70ff", Missed = GREY, Failed = RED,
 	}
 	local function history(word, name, price, note)
 		local line = ("%s   %s   %s"):format(
@@ -397,6 +424,14 @@ return function(ctx)
 		end)
 
 		if kind == "Pet" then
+			numberInput(Tab, "Keep If Earns", "Never auto sells pets making this much $/s, e.g. 1Qi (0 = off)", shortNumber(settings.keepIncome), 0, function(n)
+				settings.keepIncome = n
+			end)
+
+			numberInput(Tab, "Keep Max Price", "Most you'd pay for a pet to keep", settings.keepMax, 0, function(n)
+				settings.keepMax = n
+			end)
+
 			suffixInput(Tab, "Min Income", "Least $/s a pet must make", function(n) k.minIncome = n end)
 		end
 
@@ -427,9 +462,16 @@ return function(ctx)
 
 	SellTab:Toggle({
 		Title = "Smart Price",
-		Desc = "Uses the going price and learns from how fast things sell, otherwise your markup",
+		Desc = "Matches the going price, otherwise uses your markup",
 		Value = settings.smartSell,
 		Callback = function(on) settings.smartSell = on end,
+	})
+
+	SellTab:Toggle({
+		Title = "Drop Stuck Prices",
+		Desc = "Lowers a price 8% every 3 minutes while others wait, never below break-even",
+		Value = settings.dropStuck,
+		Callback = function(on) settings.dropStuck = on end,
 	})
 
 	local MARKUP = {
@@ -499,7 +541,7 @@ return function(ctx)
 	end
 
 	local function breakEven(paid)
-		return math.ceil(paid / KEEP - 1e-9)
+		return math.max(MIN_PRICE, math.ceil(paid / KEEP - 1e-9))
 	end
 
 	-- Sell handle: PetId for pets, EggId for eggs, the Tool itself for fruits
@@ -832,7 +874,9 @@ return function(ctx)
 			if i <= 8 then
 				local market = worth(t.Kind, t)
 				local verdict = colored("no price data yet", GREY)
-				if market then
+				if isKeeper(t.Kind, t) then
+					verdict = colored("keeping, " .. money(income(t)) .. "/s", AMBER)
+				elseif market then
 					local result = math.round(market * KEEP - t.Amount)
 					verdict = "worth " .. amount(market) .. ", " .. (result >= 0
 						and colored("+" .. amount(result), GREEN)
@@ -852,7 +896,7 @@ return function(ctx)
 	local LOOSE_AFTER = 2 * 60 -- sniped pets: accept a weaker one of the same species by then
 	local UNSURE_LIMIT = 3 * 60 -- how long to wait for proof that an unclear buy went through
 	local MINE_EVERY = 10 -- seconds between inbox checks while something is missing
-	local FULL_WAIT = 15 -- seconds before trying again when all slots are full
+	local FULL_WAIT = 5 -- seconds before trying again when all slots are full
 	local MAX_FAILS = 5
 	local MAX_PAGES = 25 -- most pages checked to price one item
 	local priority = 0 -- above 0 = the sniper pauses so selling gets through
@@ -913,19 +957,20 @@ return function(ctx)
 		return r
 	end
 
-	-- Learns prices from how fast things sell, separately for each rarity
+	-- Learns prices from how fast things sell, separately for each rarity.
+	-- Never goes above the going price: a fast sale is worth more than a full slot
 	local FAST_SALE, SLOW_SALE = 60, 300 -- seconds
 	local boost, listedAt, seenSales = {}, {}, {}
 	local function boostKey(kind, e) return kind .. "|" .. tostring(kind == "Pet" and e.Tier or e.Name) end
 	local function nudge(key, factor)
-		boost[key] = math.clamp((boost[key] or 1) * factor, 0.85, 1.5)
+		boost[key] = math.clamp((boost[key] or 1) * factor, 0.85, 1)
 	end
 
-	local function rememberListing(p)
+	local function rememberListing(p, price)
 		if p.relist then return end
 		local key = itemKey(p.kind, p.e)
 		listedAt[key] = listedAt[key] or {}
-		table.insert(listedAt[key], { at = os.time(), group = boostKey(p.kind, p.e) })
+		table.insert(listedAt[key], { at = os.time(), group = boostKey(p.kind, p.e), price = price, paid = p.e.Price })
 	end
 
 	local function learnFromSales(mine)
@@ -935,7 +980,10 @@ return function(ctx)
 			if t.What == "Sold" and not seenSales[id] then
 				seenSales[id] = true
 				local listing = listedAt[key] and table.remove(listedAt[key], 1)
-				if listing and t.At - listing.at < FAST_SALE then nudge(listing.group, 1.05) end
+				-- only raise prices when nothing is waiting for a slot
+				if listing and not listing.dropped and #pending == 0 and t.At - listing.at < FAST_SALE then
+					nudge(listing.group, 1.05)
+				end
 			end
 		end
 		for _, list in listedAt do
@@ -997,7 +1045,7 @@ return function(ctx)
 	end
 
 	local function listPrice(p)
-		if p.price then return p.price end -- relists keep their price
+		if p.price then return p.price end -- relists already have their price
 		if settings.smartSell and (not p.market or os.clock() - p.marketAt > 300) then
 			p.market = deepWorth(p.kind, p.e) or worth(p.kind, p.e)
 			p.marketAt = os.clock()
@@ -1029,6 +1077,17 @@ return function(ctx)
 	local function active(p) return p.relist or p.unsure or settings.autoSell end
 
 	local function sellPending()
+		-- take out anything you'd rather keep
+		for i = #pending, 1, -1 do
+			local p = pending[i]
+			if not p.relist and not p.unsure and isKeeper(p.kind, p.e) then
+				p.done = true
+				table.remove(pending, i)
+				history("Kept", itemName(p.e.Name, p.e.Mutation), p.e.Price, money(income(p.e)) .. "/s")
+				save()
+			end
+		end
+
 		local waiting = 0
 		for _, p in pending do
 			if active(p) then waiting += 1 end
@@ -1041,6 +1100,13 @@ return function(ctx)
 			end
 			return
 		end
+
+		-- the loop below runs from the end, so the most profitable go last
+		for _, p in pending do
+			local value = p.market or worth(p.kind, p.e) or p.e.Price * 1.2
+			p.rank = p.relist and math.huge or value * KEEP - p.e.Price
+		end
+		table.sort(pending, function(a, b) return a.rank < b.rank end)
 
 		local note = "waiting for items to arrive"
 		local tools = {}
@@ -1058,6 +1124,7 @@ return function(ctx)
 				finished = os.time() - p.at > UNSURE_LIMIT -- it never went through
 			elseif os.clock() < fullUntil then
 				note = "listing slots are full, will retry"
+				p.note = note
 				continue
 			elseif p.retryAt and os.clock() < p.retryAt then
 				note = p.note or note
@@ -1073,15 +1140,16 @@ return function(ctx)
 					local r = askFirst("sell", handle, p.kind, CURRENCY, price)
 					if r and r.ok then
 						claimed[handle] = os.clock()
-						rememberListing(p)
+						rememberListing(p, price)
 						finished = true
 						history(p.relist and "Relisted" or "Listed", name, price, not p.relist and ("paid " .. amount(p.e.Price)) or nil)
 					elseif r and r.code == "Full" then
 						fullUntil = os.clock() + FULL_WAIT
 						note = "listing slots are full, will retry"
+						p.note = note
 					elseif r == nil or isBusy(r) then
 						p.retryAt = os.clock() + 3
-						p.note = "market busy, will retry"
+						p.note = why(r) .. ", will retry"
 						note = p.note
 					else
 						p.fails += 1
@@ -1095,6 +1163,7 @@ return function(ctx)
 					end
 				else
 					missing = true
+					p.note = "not found in your bag yet"
 					if os.time() - p.at > WAIT_LIMIT then
 						finished = true
 						history("Failed", name, nil, "not found in your bag")
@@ -1159,7 +1228,7 @@ return function(ctx)
 			local key = itemKey(t.Kind, t)
 			if (accounted[key] or 0) > 0 then
 				accounted[key] -= 1
-			elseif t.Kind == "Pet" or t.Kind == "Fruit" then -- eggs can't be told apart safely
+			elseif (t.Kind == "Pet" or t.Kind == "Fruit") and not isKeeper(t.Kind, t) then -- eggs can't be told apart safely
 				enqueue({
 					kind = t.Kind, before = {}, exact = true, recovered = true,
 					e = { Name = t.Name, Tier = t.Tier, Mutation = t.Mutation, Giant = t.Giant, Price = t.Amount },
@@ -1196,8 +1265,8 @@ return function(ctx)
 		end,
 	})
 
-	-- 12. Auto Relist (cancels a listing, then the sell queue puts it back)
-	local function relist(listing)
+	-- 12. Relisting (cancels a listing, then the sell queue puts it back)
+	local function relist(listing, newPrice)
 		for _, p in pending do
 			if p.listingId == listing.Id then return end -- already waiting
 		end
@@ -1206,7 +1275,7 @@ return function(ctx)
 		local before = itemTools(item.Kind)
 		local c = askFirst("cancel", listing.Id)
 		if c and c.code == "Sold" then return end
-		if c and (c.code == "Later" or c.code == "Busy") then return end -- not cancelled, next round tries again
+		if c and c.code ~= "Pending" and isBusy(c) then return end -- not cancelled, next round tries again
 
 		if c and c.code ~= "Returned" and c.code ~= "Pending" then
 			history("Failed", itemName(item.Name, item.Mutation), listing.Price, "relist: " .. why(c))
@@ -1215,13 +1284,15 @@ return function(ctx)
 
 		-- no answer also lands here, in case the cancel did go through
 		local p = enqueue({
-			kind = item.Kind, before = before, relist = true, exact = true, listingId = listing.Id, price = listing.Price,
+			kind = item.Kind, before = before, relist = true, exact = true, listingId = listing.Id,
+			price = newPrice or listing.Price,
 			e = { Name = item.Name, Tier = item.Tier, Mutation = item.Mutation, Giant = item.Giant, Price = listing.Price },
 		})
 		local started = os.clock()
 		while alive() and not p.done and os.clock() - started < 60 do task.wait(0.5) end
 	end
 
+	-- Auto Relist: same price, on a timer
 	task.spawn(function()
 		local last = -math.huge -- first round runs as soon as it's turned on
 		while alive() do
@@ -1244,6 +1315,48 @@ return function(ctx)
 		end
 	end)
 
+	-- Drop Stuck Prices: lowers one slow listing at a time while others wait for a slot
+	local DROP_AFTER, DROP_TO = 180, 0.92
+	local function dropOneStuck()
+		local mine = askFirst("mine", true)
+		if not (mine and mine.listings and mine.history) then return end
+		local cost = {}
+		for _, t in tradeSummary(mine).held do cost[itemKey(t.Kind, t)] = t.Amount end
+
+		for _, l in mine.listings do
+			local sameCurrency = l.Currency == nil or l.Currency == CURRENCY
+			if l.Step ~= "Open" or not l.Item or not CATS[l.Item.Kind] or not sameCurrency then continue end
+			local key = itemKey(l.Item.Kind, l.Item)
+			listedAt[key] = listedAt[key] or {}
+			local entry
+			for _, x in listedAt[key] do
+				if x.price == l.Price then entry = x break end
+			end
+			if not entry and cost[key] then -- listed before this run
+				entry = { at = os.time(), group = boostKey(l.Item.Kind, l.Item), price = l.Price, paid = cost[key] }
+				table.insert(listedAt[key], entry)
+			end
+			if entry and os.time() - entry.at > DROP_AFTER then
+				local lower = math.max(breakEven(entry.paid), math.floor(l.Price * DROP_TO))
+				if lower < l.Price then
+					entry.price, entry.at, entry.dropped = lower, os.time(), true
+					relist(l, lower)
+					return
+				end
+			end
+		end
+	end
+
+	task.spawn(function()
+		while alive() do
+			task.wait(15)
+			if settings.dropStuck and settings.autoSell and #pending > 0 then
+				local ok, err = pcall(dropOneStuck)
+				if not ok then warn("[Sniper] Price drop error:", err) end
+			end
+		end
+	end)
+
 	-- 13. Auto Buy (fast)
 	local MIN_GAP = 0.2 -- 5 scans/s, leaves room for buys under the 6/s limit
 	local MAX_GAP = 1.5 -- slowest, when the market keeps saying busy
@@ -1259,10 +1372,16 @@ return function(ctx)
 	local committed = 0 -- money in buys that haven't finished
 	local buyingKey = {} -- [item] = copies being bought right now
 
+	-- True when bought items are piling up without a slot to sell them in
+	local function queueFull()
+		return settings.autoSell and #pending >= settings.maxWaiting
+	end
+
 	local function wanted(e, kind)
 		local k = settings.kinds[kind]
 		if e.Mine or type(e.Id) ~= "string" or tried[e.Id] then return false end
-		if (tonumber(e.Price) or math.huge) > k.maxPrice then return false end
+		local limit = isKeeper(kind, e) and math.max(k.maxPrice, settings.keepMax) or k.maxPrice
+		if (tonumber(e.Price) or math.huge) > limit then return false end
 		if k.mutatedOnly and (e.Mutation == nil or e.Mutation == "Normal") then return false end
 		if next(k.muts) then
 			local has = false
@@ -1281,12 +1400,15 @@ return function(ctx)
 	-- Smart Deals: compares the price with what similar items go for right now
 	local function judge(e, entries, kind)
 		local demand = demandFor(kind, e)
+		if isKeeper(kind, e) then return 100, demand end -- resale profit doesn't matter
 		if demand < settings.minDemand and not sellsFast(entries) then return nil end
 		if holdingTooMany(itemKey(kind, e)) then return nil end
 
 		local value = floorPrice(e, entries, kind)
 		if not value then return nil end
-		local profit = (value * KEEP - e.Price) / e.Price * 100
+		local gain = value * KEEP - e.Price
+		if gain < settings.minGain then return nil end
+		local profit = gain / e.Price * 100
 		if profit < settings.minProfit then return nil end
 		return profit, demand
 	end
@@ -1317,7 +1439,7 @@ return function(ctx)
 			if wanted(e, kind) then
 				if settings.smart then
 					local profit, demand = judge(e, entries, kind)
-					if profit and worthTrying(e) then
+					if profit and (isKeeper(kind, e) or worthTrying(e)) then
 						local score = profit / 100 * e.Price * winRate(e) -- Points we can expect
 						table.insert(picks, { e = e, profit = profit, demand = demand, score = score })
 					end
@@ -1338,9 +1460,10 @@ return function(ctx)
 		for _, pick in picks do
 			local e = pick.e
 			local key = itemKey(kind, e)
-			if not (alive() and settings.on and settings.kinds[kind].on) then return tooPoor end
+			local keeper = isKeeper(kind, e)
+			if not (alive() and settings.on and settings.kinds[kind].on) or queueFull() then return tooPoor end
 			if not wanted(e, kind) then continue end
-			if settings.smart and holdingTooMany(key) then continue end
+			if settings.smart and not keeper and holdingTooMany(key) then continue end
 			if balance() - committed - settings.reserve < e.Price then
 				tooPoor = tostring(e.Name)
 				continue
@@ -1377,13 +1500,15 @@ return function(ctx)
 				bought[e.Id] = true
 				heldCount[key] = (heldCount[key] or 0) + 1
 				-- queued even with Auto Sell off, so turning it on later still sells it
-				enqueue({ e = e, kind = kind, before = before })
+				if not keeper then enqueue({ e = e, kind = kind, before = before }) end
 				local note = kind == "Pet" and (money(income(e)) .. "/s") or kind
-				if pick.profit then
+				if keeper then
+					note ..= "   KEEPING"
+				elseif pick.profit then
 					note ..= ("   est. +%d%%, %d recent sales"):format(math.floor(pick.profit), pick.demand)
 				end
 				history("Bought", name, e.Price, note .. "   " .. age .. "s old")
-			elseif r and r.code == "Later" then
+			elseif r and (r.code == "Later" or r.code == "Saving") then
 				tried[e.Id] = nil -- never got through: try again on a later scan
 				return tooPoor
 			elseif r == nil or r.code == "Pending" then
@@ -1474,7 +1599,7 @@ return function(ctx)
 		end)
 		if not learned then warn("[Sniper] Memory error:", learnErr) end
 
-		if not settings.on then return end
+		if not settings.on or queueFull() then return end
 		if tooPoor then
 			lastStatus = os.clock() + 1 -- keep this message up for a moment
 			setStatus("Not enough " .. CURRENCY .. " for " .. tooPoor)
@@ -1504,6 +1629,12 @@ return function(ctx)
 			if not settings.on then
 				setStatus("Off")
 				task.wait(0.25)
+				continue
+			end
+
+			if queueFull() then
+				setStatus("Paused: " .. #pending .. " waiting to sell")
+				task.wait(0.5)
 				continue
 			end
 
@@ -1626,7 +1757,7 @@ return function(ctx)
 			for _, p in pending do
 				table.insert(out, ("%s | paid %s | waiting %ds | %s"):format(
 					itemName(p.e.Name, p.e.Mutation), tostring(p.e.Price), os.time() - p.at,
-					p.unsure and "unsure" or p.note or "not found yet"
+					p.unsure and "unsure" or p.note or "not tried yet"
 				))
 			end
 
