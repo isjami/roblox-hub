@@ -16,9 +16,6 @@ return function(ctx)
 	local configModule = EggGame and EggGame:WaitForChild("Config", 15)
 	if not Market or not configModule then error("Market remote or Config not found") end
 
-	local TrainUpgrade = Remotes:WaitForChild("TrainUpgrade", 5)
-	local UpgradeIncubator = Remotes:WaitForChild("UpgradeIncubator", 5)
-
 	local Config = require(configModule)
 	local okShared, Shared = pcall(function()
 		return require(ReplicatedStorage:WaitForChild("Shared", 10):WaitForChild("Config", 10))
@@ -474,40 +471,42 @@ return function(ctx)
 		Callback = function(on) settings.dropStuck = on end,
 	})
 
-	local MARKUP = {
-		pct = { Title = "Markup %", Desc = "Percent added on top of what you paid", Key = "markupPct" },
-		add = { Title = "Markup Amount", Desc = CURRENCY .. " added on top of what you paid", Key = "markupAdd" },
-	}
-	local MarkupInput
+	do
+		local MARKUP = {
+			pct = { Title = "Markup %", Desc = "Percent added on top of what you paid", Key = "markupPct" },
+			add = { Title = "Markup Amount", Desc = CURRENCY .. " added on top of what you paid", Key = "markupAdd" },
+		}
+		local MarkupInput
 
-	SellTab:Dropdown({
-		Title = "Markup Type",
-		Values = { "Percent", "Flat Amount" },
-		Value = settings.markupMode == "add" and "Flat Amount" or "Percent",
-		Callback = function(option)
-			settings.markupMode = optionName(option) == "Flat Amount" and "add" or "pct"
-			if not MarkupInput then return end
-			local info = MARKUP[settings.markupMode]
-			pcall(function()
-				MarkupInput:SetTitle(info.Title)
-				MarkupInput:SetDesc(info.Desc)
-				MarkupInput:Set(tostring(settings[info.Key]))
-			end)
-		end,
-	})
+		SellTab:Dropdown({
+			Title = "Markup Type",
+			Values = { "Percent", "Flat Amount" },
+			Value = settings.markupMode == "add" and "Flat Amount" or "Percent",
+			Callback = function(option)
+				settings.markupMode = optionName(option) == "Flat Amount" and "add" or "pct"
+				if not MarkupInput then return end
+				local info = MARKUP[settings.markupMode]
+				pcall(function()
+					MarkupInput:SetTitle(info.Title)
+					MarkupInput:SetDesc(info.Desc)
+					MarkupInput:Set(tostring(settings[info.Key]))
+				end)
+			end,
+		})
 
-	local startMarkup = MARKUP[settings.markupMode]
-	MarkupInput = SellTab:Input({
-		Title = startMarkup.Title,
-		Desc = startMarkup.Desc,
-		Value = tostring(settings[startMarkup.Key]),
-		Placeholder = "e.g. 20, 2.5K",
-		Callback = function(raw)
-			local info = MARKUP[settings.markupMode]
-			local n = parseNumber(raw)
-			if n and n >= 0 then settings[info.Key] = n else invalid(info.Title) end
-		end,
-	})
+		local startMarkup = MARKUP[settings.markupMode]
+		MarkupInput = SellTab:Input({
+			Title = startMarkup.Title,
+			Desc = startMarkup.Desc,
+			Value = tostring(settings[startMarkup.Key]),
+			Placeholder = "e.g. 20, 2.5K",
+			Callback = function(raw)
+				local info = MARKUP[settings.markupMode]
+				local n = parseNumber(raw)
+				if n and n >= 0 then settings[info.Key] = n else invalid(info.Title) end
+			end,
+		})
+	end
 
 	SellTab:Paragraph({
 		Title = "Market Fees",
@@ -930,18 +929,20 @@ return function(ctx)
 
 	-- Bring back whatever the last run hadn't listed yet. The wait starts again,
 	-- so nothing expires before your bag has loaded
-	local savedQueue = readJson(SAVE_FILE).queue
-	for _, p in type(savedQueue) == "table" and savedQueue or {} do
-		if type(p) == "table" and CATS[p.kind] and type(p.e) == "table" and tonumber(p.e.Price) and not p.unsure then
-			local before = {}
-			if p.kind ~= "Fruit" then
-				for _, handle in p.before or {} do before[handle] = true end
-			elseif not p.recovered then
-				before = itemTools("Fruit")
+	do
+		local savedQueue = readJson(SAVE_FILE).queue
+		for _, p in type(savedQueue) == "table" and savedQueue or {} do
+			if type(p) == "table" and CATS[p.kind] and type(p.e) == "table" and tonumber(p.e.Price) and not p.unsure then
+				local before = {}
+				if p.kind ~= "Fruit" then
+					for _, handle in p.before or {} do before[handle] = true end
+				elseif not p.recovered then
+					before = itemTools("Fruit")
+				end
+				p.before, p.fails, p.at = before, 0, os.time()
+				p.exact = p.exact or p.relist
+				table.insert(pending, p)
 			end
-			p.before, p.fails, p.at = before, 0, os.time()
-			p.exact = p.exact or p.relist
-			table.insert(pending, p)
 		end
 	end
 
@@ -1208,146 +1209,147 @@ return function(ctx)
 		end
 	end)
 
-	-- Queues items you bought but never sold, using the price in the market's own history
-	local function recoverUnsold()
-		local mine = askFirst("mine", true)
-		if not (mine and type(mine.history) == "table") then return nil end
-
-		local accounted = {} -- already listed or already queued
-		local function add(kind, e)
-			local key = itemKey(kind, e)
-			accounted[key] = (accounted[key] or 0) + 1
-		end
-		for _, listing in mine.listings or {} do
-			if listing.Item then add(listing.Item.Kind, listing.Item) end
-		end
-		for _, p in pending do add(p.kind, p.e) end
-
-		local added = 0
-		for _, t in tradeSummary(mine).held do
-			local key = itemKey(t.Kind, t)
-			if (accounted[key] or 0) > 0 then
-				accounted[key] -= 1
-			elseif (t.Kind == "Pet" or t.Kind == "Fruit") and not isKeeper(t.Kind, t) then -- eggs can't be told apart safely
-				enqueue({
-					kind = t.Kind, before = {}, exact = true, recovered = true,
-					e = { Name = t.Name, Tier = t.Tier, Mutation = t.Mutation, Giant = t.Giant, Price = t.Amount },
-				})
-				added += 1
-			end
-		end
-		return added
-	end
-
-	local recovering = false
-	SellTab:Button({
-		Title = "Recover Unsold Buys",
-		Desc = "Queues pets and fruits you bought but never sold, at the price you paid",
-		Callback = function()
-			if recovering then return end
-			recovering = true
-			task.spawn(function()
-				local ok, added = pcall(recoverUnsold)
-				recovering = false
-				local message
-				if not ok then
-					warn("[Sniper] Recover error:", added)
-					message = "Something went wrong, see F9."
-				elseif not added then
-					message = "Market is busy, try again."
-				elseif added == 0 then
-					message = "Nothing to recover."
-				else
-					message = ("Queued %d.%s"):format(added, settings.autoSell and "" or " Turn on Auto Sell Bought to list them.")
-				end
-				WindUI:Notify({ Title = "Recover Unsold Buys", Content = message, Duration = 5 })
-			end)
-		end,
-	})
-
-	-- 12. Relisting (cancels a listing, then the sell queue puts it back)
-	local function relist(listing, newPrice)
-		for _, p in pending do
-			if p.listingId == listing.Id then return end -- already waiting
-		end
-
-		local item = listing.Item
-		local before = itemTools(item.Kind)
-		local c = askFirst("cancel", listing.Id)
-		if c and c.code == "Sold" then return end
-		if c and c.code ~= "Pending" and isBusy(c) then return end -- not cancelled, next round tries again
-
-		if c and c.code ~= "Returned" and c.code ~= "Pending" then
-			history("Failed", itemName(item.Name, item.Mutation), listing.Price, "relist: " .. why(c))
-			return
-		end
-
-		-- no answer also lands here, in case the cancel did go through
-		local p = enqueue({
-			kind = item.Kind, before = before, relist = true, exact = true, listingId = listing.Id,
-			price = newPrice or listing.Price,
-			e = { Name = item.Name, Tier = item.Tier, Mutation = item.Mutation, Giant = item.Giant, Price = listing.Price },
-		})
-		local started = os.clock()
-		while alive() and not p.done and os.clock() - started < 60 do task.wait(0.5) end
-	end
-
-	-- Auto Relist: same price, on a timer
+	-- 12. Recover and Relist (in its own function: Roblox allows 200 locals per function)
 	task.spawn(function()
-		local last = -math.huge -- first round runs as soon as it's turned on
-		while alive() do
-			if not settings.autoRelist then
-				last = -math.huge
-			elseif os.clock() - last >= settings.relistEvery * 60 then
-				last = os.clock()
-				local mine = askFirst("mine", true)
-				for _, listing in mine and mine.listings or {} do
-					if not (alive() and settings.autoRelist) then break end
-					local sameCurrency = listing.Currency == nil or listing.Currency == CURRENCY
-					if listing.Step == "Open" and listing.Item and CATS[listing.Item.Kind] and sameCurrency then
-						local ok, err = pcall(relist, listing)
-						if not ok then warn("[Sniper] Relist error:", err) end
-						task.wait(1.5)
+		-- Queues items you bought but never sold, using the price in the market's own history
+		local function recoverUnsold()
+			local mine = askFirst("mine", true)
+			if not (mine and type(mine.history) == "table") then return nil end
+
+			local accounted = {} -- already listed or already queued
+			local function add(kind, e)
+				local key = itemKey(kind, e)
+				accounted[key] = (accounted[key] or 0) + 1
+			end
+			for _, listing in mine.listings or {} do
+				if listing.Item then add(listing.Item.Kind, listing.Item) end
+			end
+			for _, p in pending do add(p.kind, p.e) end
+
+			local added = 0
+			for _, t in tradeSummary(mine).held do
+				local key = itemKey(t.Kind, t)
+				if (accounted[key] or 0) > 0 then
+					accounted[key] -= 1
+				elseif (t.Kind == "Pet" or t.Kind == "Fruit") and not isKeeper(t.Kind, t) then -- eggs can't be told apart safely
+					enqueue({
+						kind = t.Kind, before = {}, exact = true, recovered = true,
+						e = { Name = t.Name, Tier = t.Tier, Mutation = t.Mutation, Giant = t.Giant, Price = t.Amount },
+					})
+					added += 1
+				end
+			end
+			return added
+		end
+
+		local recovering = false
+		SellTab:Button({
+			Title = "Recover Unsold Buys",
+			Desc = "Queues pets and fruits you bought but never sold, at the price you paid",
+			Callback = function()
+				if recovering then return end
+				recovering = true
+				task.spawn(function()
+					local ok, added = pcall(recoverUnsold)
+					recovering = false
+					local message
+					if not ok then
+						warn("[Sniper] Recover error:", added)
+						message = "Something went wrong, see F9."
+					elseif not added then
+						message = "Market is busy, try again."
+					elseif added == 0 then
+						message = "Nothing to recover."
+					else
+						message = ("Queued %d.%s"):format(added, settings.autoSell and "" or " Turn on Auto Sell Bought to list them.")
+					end
+					WindUI:Notify({ Title = "Recover Unsold Buys", Content = message, Duration = 5 })
+				end)
+			end,
+		})
+
+		-- Cancels a listing, then the sell queue puts it back
+		local function relist(listing, newPrice)
+			for _, p in pending do
+				if p.listingId == listing.Id then return end -- already waiting
+			end
+
+			local item = listing.Item
+			local before = itemTools(item.Kind)
+			local c = askFirst("cancel", listing.Id)
+			if c and c.code == "Sold" then return end
+			if c and c.code ~= "Pending" and isBusy(c) then return end -- not cancelled, next round tries again
+
+			if c and c.code ~= "Returned" and c.code ~= "Pending" then
+				history("Failed", itemName(item.Name, item.Mutation), listing.Price, "relist: " .. why(c))
+				return
+			end
+
+			-- no answer also lands here, in case the cancel did go through
+			local p = enqueue({
+				kind = item.Kind, before = before, relist = true, exact = true, listingId = listing.Id,
+				price = newPrice or listing.Price,
+				e = { Name = item.Name, Tier = item.Tier, Mutation = item.Mutation, Giant = item.Giant, Price = listing.Price },
+			})
+			local started = os.clock()
+			while alive() and not p.done and os.clock() - started < 60 do task.wait(0.5) end
+		end
+
+		-- Auto Relist: same price, on a timer
+		task.spawn(function()
+			local last = -math.huge -- first round runs as soon as it's turned on
+			while alive() do
+				if not settings.autoRelist then
+					last = -math.huge
+				elseif os.clock() - last >= settings.relistEvery * 60 then
+					last = os.clock()
+					local mine = askFirst("mine", true)
+					for _, listing in mine and mine.listings or {} do
+						if not (alive() and settings.autoRelist) then break end
+						local sameCurrency = listing.Currency == nil or listing.Currency == CURRENCY
+						if listing.Step == "Open" and listing.Item and CATS[listing.Item.Kind] and sameCurrency then
+							local ok, err = pcall(relist, listing)
+							if not ok then warn("[Sniper] Relist error:", err) end
+							task.wait(1.5)
+						end
+					end
+				end
+				task.wait(2)
+			end
+		end)
+
+		-- Drop Stuck Prices: lowers one slow listing at a time while others wait for a slot
+		local DROP_AFTER, DROP_TO = 180, 0.92
+		local function dropOneStuck()
+			local mine = askFirst("mine", true)
+			if not (mine and mine.listings and mine.history) then return end
+			local cost = {}
+			for _, t in tradeSummary(mine).held do cost[itemKey(t.Kind, t)] = t.Amount end
+
+			for _, l in mine.listings do
+				local sameCurrency = l.Currency == nil or l.Currency == CURRENCY
+				if l.Step ~= "Open" or not l.Item or not CATS[l.Item.Kind] or not sameCurrency then continue end
+				local key = itemKey(l.Item.Kind, l.Item)
+				listedAt[key] = listedAt[key] or {}
+				local entry
+				for _, x in listedAt[key] do
+					if x.price == l.Price then entry = x break end
+				end
+				if not entry and cost[key] then -- listed before this run
+					entry = { at = os.time(), group = boostKey(l.Item.Kind, l.Item), price = l.Price, paid = cost[key] }
+					table.insert(listedAt[key], entry)
+				end
+				if entry and os.time() - entry.at > DROP_AFTER then
+					local lower = math.max(breakEven(entry.paid), math.floor(l.Price * DROP_TO))
+					if lower < l.Price then
+						entry.price, entry.at, entry.dropped = lower, os.time(), true
+						relist(l, lower)
+						return
 					end
 				end
 			end
-			task.wait(2)
 		end
-	end)
 
-	-- Drop Stuck Prices: lowers one slow listing at a time while others wait for a slot
-	local DROP_AFTER, DROP_TO = 180, 0.92
-	local function dropOneStuck()
-		local mine = askFirst("mine", true)
-		if not (mine and mine.listings and mine.history) then return end
-		local cost = {}
-		for _, t in tradeSummary(mine).held do cost[itemKey(t.Kind, t)] = t.Amount end
-
-		for _, l in mine.listings do
-			local sameCurrency = l.Currency == nil or l.Currency == CURRENCY
-			if l.Step ~= "Open" or not l.Item or not CATS[l.Item.Kind] or not sameCurrency then continue end
-			local key = itemKey(l.Item.Kind, l.Item)
-			listedAt[key] = listedAt[key] or {}
-			local entry
-			for _, x in listedAt[key] do
-				if x.price == l.Price then entry = x break end
-			end
-			if not entry and cost[key] then -- listed before this run
-				entry = { at = os.time(), group = boostKey(l.Item.Kind, l.Item), price = l.Price, paid = cost[key] }
-				table.insert(listedAt[key], entry)
-			end
-			if entry and os.time() - entry.at > DROP_AFTER then
-				local lower = math.max(breakEven(entry.paid), math.floor(l.Price * DROP_TO))
-				if lower < l.Price then
-					entry.price, entry.at, entry.dropped = lower, os.time(), true
-					relist(l, lower)
-					return
-				end
-			end
-		end
-	end
-
-	task.spawn(function()
 		while alive() do
 			task.wait(15)
 			if settings.dropStuck and settings.autoSell and #pending > 0 then
@@ -1671,33 +1673,34 @@ return function(ctx)
 	end)
 
 	-- 14. Upgrades Tab
-	local MAX_INCUBATORS = type(Config.IncubatorPrices) == "table" and #Config.IncubatorPrices or 0
-	if MAX_INCUBATORS == 0 then MAX_INCUBATORS = 4 end
-	local upgrades = { train = false, incubators = false }
-
-	local UpgradesTab = Window:Tab({ Title = "Upgrades", Icon = "trending-up" })
-
-	UpgradesTab:Toggle({
-		Title = "Auto Upgrade Train",
-		Desc = TrainUpgrade and "Tries to upgrade the train every second" or "TrainUpgrade remote not found",
-		Value = false,
-		Callback = function(on) upgrades.train = on end,
-	})
-
-	UpgradesTab:Toggle({
-		Title = "Auto Upgrade Incubators",
-		Desc = UpgradeIncubator and ("Upgrades incubators 1 to " .. MAX_INCUBATORS) or "UpgradeIncubator remote not found",
-		Value = false,
-		Callback = function(on) upgrades.incubators = on end,
-	})
-
 	task.spawn(function()
+		local UpgradesTab = Window:Tab({ Title = "Upgrades", Icon = "trending-up" })
+		local TrainUpgrade = Remotes:FindFirstChild("TrainUpgrade")
+		local UpgradeIncubator = Remotes:FindFirstChild("UpgradeIncubator")
+		local maxIncubators = type(Config.IncubatorPrices) == "table" and #Config.IncubatorPrices or 0
+		if maxIncubators == 0 then maxIncubators = 4 end
+		local upgrades = { train = false, incubators = false }
+
+		UpgradesTab:Toggle({
+			Title = "Auto Upgrade Train",
+			Desc = TrainUpgrade and "Tries to upgrade the train every second" or "TrainUpgrade remote not found",
+			Value = false,
+			Callback = function(on) upgrades.train = on end,
+		})
+
+		UpgradesTab:Toggle({
+			Title = "Auto Upgrade Incubators",
+			Desc = UpgradeIncubator and ("Upgrades incubators 1 to " .. maxIncubators) or "UpgradeIncubator remote not found",
+			Value = false,
+			Callback = function(on) upgrades.incubators = on end,
+		})
+
 		while alive() do
 			if upgrades.train and TrainUpgrade then
 				TrainUpgrade:FireServer()
 			end
 			if upgrades.incubators and UpgradeIncubator then
-				for i = 1, MAX_INCUBATORS do
+				for i = 1, maxIncubators do
 					if not (alive() and upgrades.incubators) then break end
 					UpgradeIncubator:FireServer(i)
 					task.wait(0.25)
@@ -1708,7 +1711,7 @@ return function(ctx)
 	end)
 
 	-- 15. Reports Tab (copies everything needed to check how the script is doing)
-	do
+	task.spawn(function()
 		local ReportsTab = Window:Tab({ Title = "Reports", Icon = "clipboard-copy" })
 		local working = false
 
@@ -1852,13 +1855,14 @@ return function(ctx)
 			Desc = "Checks every page of your ticked pet rarities, can take a minute",
 			Callback = function() runReport("Price Check", buildPriceCheck) end,
 		})
-	end
+	end)
 
 	-- 16. Self-checks: number reading, sell price and going price
-	assert(parseNumber("2.5k") == 2500 and parseNumber("1T") == 1e12 and parseNumber("1Qi") == 1e18
-		and math.abs(parseNumber("2Tg") / 2e93 - 1) < 1e-9 and parseNumber("abc") == nil, "parseNumber broken")
-	assert(goingPrice({ 45, 12, 46 }, { 12, 45, 46 }) == 45, "goingPrice broken") -- the 12 is a steal, not the price
-	do -- 100 paid: +20% = 120, +5 = 105
+	task.spawn(function()
+		assert(parseNumber("2.5k") == 2500 and parseNumber("1T") == 1e12 and parseNumber("1Qi") == 1e18
+			and math.abs(parseNumber("2Tg") / 2e93 - 1) < 1e-9 and parseNumber("abc") == nil, "parseNumber broken")
+		assert(goingPrice({ 45, 12, 46 }, { 12, 45, 46 }) == 45, "goingPrice broken") -- the 12 is a steal, not the price
+		-- 100 paid: +20% = 120, +5 = 105
 		local mode, pct, add = settings.markupMode, settings.markupPct, settings.markupAdd
 		settings.markupPct, settings.markupAdd = 20, 5
 		settings.markupMode = "pct"
@@ -1866,5 +1870,5 @@ return function(ctx)
 		settings.markupMode = "add"
 		assert(sellPrice(100) == 105, "sellPrice + broken")
 		settings.markupMode, settings.markupPct, settings.markupAdd = mode, pct, add
-	end
+	end)
 end
