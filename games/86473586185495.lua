@@ -177,16 +177,19 @@ return function(ctx)
 		})
 	end
 
+	-- Updates a paragraph only when its text changes
+	local function statusSetter(paragraph, current)
+		return function(str)
+			if str == current then return end
+			current = str
+			pcall(function() paragraph:SetDesc(str) end)
+		end
+	end
+
 	-- 5. Sniper Tab
 	local SniperTab = Window:Tab({ Title = "Market Sniper", Icon = "crosshair" })
 
-	local StatusLabel = SniperTab:Paragraph({ Title = "Status", Desc = "Off" })
-	local lastStatus = "Off"
-	local function setStatus(str)
-		if str == lastStatus then return end
-		lastStatus = str
-		pcall(function() StatusLabel:SetDesc(str) end)
-	end
+	local setStatus = statusSetter(SniperTab:Paragraph({ Title = "Status", Desc = "Off" }), "Off")
 
 	SniperTab:Toggle({
 		Title = "Auto Buy",
@@ -195,7 +198,7 @@ return function(ctx)
 		Callback = function(on) settings.on = on end,
 	})
 
-	local HistoryLabel = SniperTab:Paragraph({ Title = "History", Desc = "Nothing yet" })
+	local setHistory = statusSetter(SniperTab:Paragraph({ Title = "History", Desc = "Nothing yet" }), "Nothing yet")
 	local historyLines = {}
 	local HISTORY_MAX = 15
 	local function history(word, name, price, note)
@@ -204,7 +207,7 @@ return function(ctx)
 		if note then line ..= "  (" .. note .. ")" end
 		table.insert(historyLines, 1, line)
 		historyLines[HISTORY_MAX + 1] = nil
-		pcall(function() HistoryLabel:SetDesc(table.concat(historyLines, "\n")) end)
+		setHistory(table.concat(historyLines, "\n"))
 	end
 
 	-- 6. Pets / Eggs / Fruits Tabs
@@ -247,13 +250,7 @@ return function(ctx)
 	-- 7. Selling Tab
 	local SellTab = Window:Tab({ Title = "Selling", Icon = "tag" })
 
-	SellTab:Paragraph({
-		Title = "Market Fees",
-		Desc = ("Game takes %g%% + %g%%"):format(
-			(tonumber(MarketCfg.ListFee) or 0) * 100,
-			(tonumber(MarketCfg.Tax) or 0) * 100
-		),
-	})
+	local setSell = statusSetter(SellTab:Paragraph({ Title = "Auto Sell Status", Desc = "Off" }), "Off")
 
 	SellTab:Toggle({
 		Title = "Auto Sell Bought",
@@ -289,6 +286,14 @@ return function(ctx)
 	numberInput(SellTab, "Relist Every", "Minutes between rounds (minimum 1)", settings.relistEvery, 1, function(n)
 		settings.relistEvery = n
 	end)
+
+	SellTab:Paragraph({
+		Title = "Market Fees",
+		Desc = ("Game takes %g%% + %g%%"):format(
+			(tonumber(MarketCfg.ListFee) or 0) * 100,
+			(tonumber(MarketCfg.Tax) or 0) * 100
+		),
+	})
 
 	-- 8. Inventory
 	local function sellPrice(paid)
@@ -349,12 +354,30 @@ return function(ctx)
 	-- 9. Auto Sell (bought items can arrive over a minute late, so they queue)
 	local pending, claimed = {}, {}
 	local WAIT_LIMIT = 15 * 60
+	local priority = 0 -- above 0 = the sniper pauses so selling gets through
+
+	local function askFirst(...)
+		priority += 1
+		local r
+		for _ = 1, 8 do
+			r = ask(...)
+			if not isBusy(r) then break end
+			task.wait(0.3)
+		end
+		priority -= 1
+		return r
+	end
 
 	local function sellPending()
-		if #pending == 0 then return end
-		local mine = ask("mine", true)
-		for _, item in mine and mine.inbox or {} do ask("collect", item.Index) end
+		if #pending == 0 then
+			setSell("Nothing to sell: no items bought since the script started")
+			return
+		end
 
+		local mine = askFirst("mine", true)
+		for _, item in mine and mine.inbox or {} do askFirst("collect", item.Index) end
+
+		local note = "waiting for items to arrive"
 		local tools = {}
 		for i = #pending, 1, -1 do
 			if not (alive() and settings.autoSell) then return end
@@ -372,234 +395,52 @@ return function(ctx)
 
 			if handle then
 				local price = sellPrice(p.e.Price)
-				local r = ask("sell", handle, p.kind, CURRENCY, price)
+				local r = askFirst("sell", handle, p.kind, CURRENCY, price)
 				if r and r.ok then
 					claimed[handle] = true
 					table.remove(pending, i)
 					history("Listed", name, price)
-				elseif not isBusy(r) then
+				elseif r and r.code == "Full" then
+					note = "listing slots are full, will retry"
+					break
+				elseif r == nil or isBusy(r) then
+					note = "market busy, will retry"
+				else
 					table.remove(pending, i)
 					history("Failed", name, price, "sell: " .. why(r))
 				end
-				task.wait(1)
+				task.wait(0.5)
 			elseif os.clock() - p.at > WAIT_LIMIT then
 				table.remove(pending, i)
 				history("Failed", name, nil, "never arrived")
 			end
 		end
+		setSell(#pending > 0 and (#pending .. " in queue, " .. note) or "Everything is listed")
 	end
 
 	task.spawn(function()
 		while alive() do
-			if settings.autoSell then sellPending() end
+			if settings.autoSell then
+				local ok, err = pcall(sellPending)
+				if not ok then
+					warn("[Sniper] Auto sell error:", err)
+					setSell("Error: " .. tostring(err))
+				end
+			else
+				setSell("Off")
+			end
 			task.wait(3)
 		end
 	end)
 
-	-- 10. Sell From Inventory
-	local bag = {
-		selected = {}, -- [group key] = true
-		price = nil, -- must be set before anything is listed
-		count = 1,
-		auto = false,
-		busy = false,
-	}
-	local labelToKey = {}
-	local recentlyListed = {}
-
-	local function describe(kind, tool)
-		if kind == "Pet" then
-			return {
-				Name = tool:GetAttribute("PetSpecies"), Tier = tool:GetAttribute("PetTier"),
-				Mutation = tool:GetAttribute("PetMutation"), Giant = tool:GetAttribute("PetGiant"),
-			}
-		elseif kind == "Egg" then
-			return { Name = tool.Name, Mutation = tool:GetAttribute("EggMutation"), Giant = tool:GetAttribute("EggGiant") }
-		end
-		return {
-			Name = tool:GetAttribute("Fruit"),
-			Mutation = tool:GetAttribute("Mutation"), Giant = tool:GetAttribute("Giant"),
-		}
-	end
-
-	-- Only identical items share a key
-	local function groupKey(kind, e)
-		return table.concat({
-			kind, tostring(e.Tier), tostring(e.Name), e.Mutation or "Normal", tostring(tonumber(e.Giant) or 0),
-		}, "|")
-	end
-
-	local function bagLabels()
-		local groups = {}
-		for _, kind in KINDS do
-			for _, tool in itemTools(kind) do
-				local e = describe(kind, tool)
-				local key = groupKey(kind, e)
-				groups[key] = groups[key] or { kind = kind, e = e, count = 0 }
-				groups[key].count += 1
-			end
-		end
-
-		labelToKey = {}
-		local labels = {}
-		for key, group in groups do
-			local e = group.e
-			local base = ("%s: %s%s"):format(group.kind, e.Tier and (e.Tier .. " ") or "", itemName(e.Name, e.Mutation))
-			if (tonumber(e.Giant) or 0) > 0 then base ..= " Giant" end
-			if group.kind == "Pet" then base ..= " " .. money(income(e)) .. "/s" end
-			base ..= " x" .. group.count
-
-			local label, n = base, 1
-			while labelToKey[label] do
-				n += 1
-				label = base .. " #" .. n
-			end
-			labelToKey[label] = key
-			table.insert(labels, label)
-		end
-		table.sort(labels)
-		return labels
-	end
-
-	local function notify(content)
-		WindUI:Notify({ Title = "Sell From Inventory", Content = content, Duration = 4 })
-	end
-
-	-- Returns how many were listed, and why it stopped early (if it did)
-	local function listBag(limit, keepGoing)
-		local listed = 0
-		for _, kind in KINDS do
-			for handle, tool in itemTools(kind) do
-				if listed >= limit or not (alive() and keepGoing()) then return listed end
-				local e = describe(kind, tool)
-				local recent = recentlyListed[handle]
-				if bag.selected[groupKey(kind, e)] and not (recent and os.clock() - recent < 30) then
-					local price = bag.price
-					local name = itemName(e.Name, e.Mutation)
-					local r
-					for _ = 1, 6 do
-						r = ask("sell", handle, kind, CURRENCY, price)
-						if not isBusy(r) then break end
-						task.wait(1.5)
-					end
-
-					if r and r.ok then
-						listed += 1
-						recentlyListed[handle] = os.clock()
-						claimed[handle] = true
-						history("Listed", name, price)
-					elseif r and r.code == "Full" then
-						return listed, "all listing slots are full"
-					else
-						recentlyListed[handle] = os.clock()
-						history("Failed", name, price, "sell: " .. why(r))
-					end
-					task.wait(1)
-				end
-			end
-		end
-		return listed
-	end
-
-	local function runBag(limit, keepGoing)
-		if bag.busy then return nil end
-		bag.busy = true
-		local ok, listed, reason = pcall(listBag, limit, keepGoing)
-		bag.busy = false
-		if not ok then
-			warn("[Sniper] Inventory sell error:", listed)
-			return 0, "error, see F9"
-		end
-		return listed, reason
-	end
-
-	SellTab:Paragraph({
-		Title = "Sell From Inventory",
-		Desc = ("Pick items, set a price, then list them. Max %d listings at once."):format(MAX_LISTINGS),
-	})
-
-	local BagDropdown = SellTab:Dropdown({
-		Title = "Items",
-		Desc = "Press Refresh Items if your bag changed",
-		Values = bagLabels(),
-		Value = {},
-		Multi = true,
-		AllowNone = true,
-		SearchBarEnabled = true,
-		Callback = function(options)
-			local set = {}
-			for _, option in type(options) == "table" and options or { options } do
-				local label = optionName(option)
-				local key = label and labelToKey[label]
-				if key then set[key] = true end
-			end
-			bag.selected = set
-		end,
-	})
-
-	SellTab:Button({
-		Title = "Refresh Items",
-		Desc = "Reloads your bag and clears the selection",
-		Callback = function()
-			BagDropdown:Refresh(bagLabels())
-			pcall(function() BagDropdown:Select({}) end)
-			bag.selected = {}
-		end,
-	})
-
-	numberInput(SellTab, "Price Each", "In " .. CURRENCY .. ", minimum " .. MIN_PRICE, "", MIN_PRICE, function(n)
-		bag.price = math.floor(n)
-	end)
-
-	numberInput(SellTab, "How Many", "Most to list per button press", bag.count, 1, function(n)
-		bag.count = math.floor(n)
-	end)
-
-	SellTab:Button({
-		Title = "List Selected",
-		Desc = "Lists the selected items at Price Each",
-		Callback = function()
-			if not next(bag.selected) then notify("Pick at least one item first.") return end
-			if not bag.price then notify("Set Price Each first.") return end
-			task.spawn(function()
-				local listed, reason = runBag(bag.count, function() return true end)
-				if not listed then notify("Already listing, wait a moment.") return end
-				notify(("Listed %d%s"):format(listed, reason and (", " .. reason) or ""))
-			end)
-		end,
-	})
-
-	SellTab:Toggle({
-		Title = "Auto List Selected",
-		Desc = "Lists ALL selected items, refilling slots as they sell",
-		Value = false,
-		Callback = function(on)
-			bag.auto = on
-			if on and not (bag.price and next(bag.selected)) then
-				notify("Waiting for you to pick items and set a price.")
-			end
-		end,
-	})
-
-	task.spawn(function()
-		while alive() do
-			if bag.auto and bag.price and next(bag.selected) then
-				runBag(math.huge, function() return bag.auto and next(bag.selected) ~= nil end)
-				task.wait(15)
-			else
-				task.wait(1)
-			end
-		end
-	end)
-
-	-- 11. Auto Relist
+	-- 10. Auto Relist
 	local function relist(listing)
 		local item = listing.Item
 		local kind = item.Kind
 		local name = itemName(item.Name, item.Mutation)
 		local before = itemTools(kind)
 
-		local c = ask("cancel", listing.Id)
+		local c = askFirst("cancel", listing.Id)
 		if not (c and c.code == "Returned") then
 			if not (c and c.code == "Sold") then
 				history("Failed", name, listing.Price, "relist: " .. why(c))
@@ -624,13 +465,7 @@ return function(ctx)
 		end
 
 		claimed[handle] = true
-		recentlyListed[handle] = os.clock()
-		local r
-		for _ = 1, 6 do
-			r = ask("sell", handle, kind, listing.Currency or CURRENCY, listing.Price)
-			if not isBusy(r) then break end
-			task.wait(1.5)
-		end
+		local r = askFirst("sell", handle, kind, listing.Currency or CURRENCY, listing.Price)
 		if r and r.ok then
 			history("Relisted", name, listing.Price)
 		else
@@ -645,11 +480,12 @@ return function(ctx)
 				last = -math.huge
 			elseif os.clock() - last >= settings.relistEvery * 60 then
 				last = os.clock()
-				local mine = ask("mine", true)
+				local mine = askFirst("mine", true)
 				for _, listing in mine and mine.listings or {} do
 					if not (alive() and settings.autoRelist) then break end
 					if listing.Step == "Open" and listing.Item and CATS[listing.Item.Kind] then
-						relist(listing)
+						local ok, err = pcall(relist, listing)
+						if not ok then warn("[Sniper] Relist error:", err) end
 						task.wait(1.5)
 					end
 				end
@@ -658,7 +494,7 @@ return function(ctx)
 		end
 	end)
 
-	-- 12. Auto Buy (fast)
+	-- 11. Auto Buy (fast)
 	local MIN_GAP = 0.2 -- 5 scans/s, leaves room for buys under the 6/s limit
 	local MAX_GAP = 1.5 -- slowest, when the market keeps saying busy
 	local MAX_IN_FLIGHT = 3 -- scans waiting for a reply at once
@@ -781,9 +617,9 @@ return function(ctx)
 				continue
 			end
 
-			-- buys go first: scanning pauses while one is being sent
+			-- scanning pauses while a buy or a sell is being sent
 			local buyActive = buying > 0 and os.clock() - buyStart < 3
-			if inFlight < MAX_IN_FLIGHT and not buyActive then
+			if inFlight < MAX_IN_FLIGHT and not buyActive and priority == 0 then
 				index = index % #targets + 1
 				local target = targets[index]
 				task.spawn(scan, target.kind, target.cat)
@@ -794,7 +630,7 @@ return function(ctx)
 		end
 	end)
 
-	-- 13. Upgrades Tab
+	-- 12. Upgrades Tab
 	local MAX_INCUBATORS = type(Config.IncubatorPrices) == "table" and #Config.IncubatorPrices or 0
 	if MAX_INCUBATORS == 0 then MAX_INCUBATORS = 4 end
 	local upgrades = { train = false, incubators = false }
