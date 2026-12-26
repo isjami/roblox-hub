@@ -28,6 +28,7 @@ return function(ctx)
 	local MIN_PRICE = tonumber(MarketCfg.MinPrice) or 1
 	local MAX_LISTINGS = tonumber(MarketCfg.MaxListings) or 10
 	local PAGE_SIZE = tonumber(MarketCfg.PageSize) or 20
+	local DURATION = tonumber(MarketCfg.Duration) or 259200 -- how long a listing lasts
 	local LIST_FEE = tonumber(MarketCfg.ListFee) or 0
 	local TAX = tonumber(MarketCfg.Tax) or 0
 	local KEEP = 1 - LIST_FEE - TAX -- share of a sale you keep
@@ -69,17 +70,17 @@ return function(ctx)
 	local settings = {
 		on = false,
 		kinds = {
-			Pet = kindSettings(true, 30, { Celestial = true, Cosmic = true }),
+			Pet = kindSettings(true, 36, { Celestial = true, Cosmic = true }),
 			Egg = kindSettings(false, 50, {}),
 			Fruit = kindSettings(false, 50, {}),
 		},
 		smart = true,
 		minProfit = 15, -- % left after fees
-		minDemand = 2, -- recent sales needed before buying (0 = ignore demand)
+		minDemand = 2, -- recent sales needed, unless the listings are fresh (0 = ignore demand)
 		maxHold = 2, -- most unsold copies of the same item
 		reserve = 0, -- never spend below this balance
 		autoSell = false,
-		smartSell = false, -- list at market value instead of the markup
+		smartSell = true, -- list at the going price instead of the markup
 		markupMode = "pct", -- "pct" = % on top of price paid, "add" = flat amount
 		markupPct = 20,
 		markupAdd = 5,
@@ -301,7 +302,7 @@ return function(ctx)
 		settings.minProfit = n
 	end)
 
-	numberInput(SniperTab, "Min Demand", "Smart Deals: sales seen in the last 24h (0 = ignore)", settings.minDemand, 0, function(n)
+	numberInput(SniperTab, "Min Demand", "Smart Deals: sales in 24h, skipped if listings are fresh (0 = ignore)", settings.minDemand, 0, function(n)
 		settings.minDemand = n
 	end)
 
@@ -415,7 +416,7 @@ return function(ctx)
 
 	SellTab:Toggle({
 		Title = "Smart Price",
-		Desc = "Lists at market value when it's known, otherwise uses your markup",
+		Desc = "Matches the cheapest listing that's as good or better, otherwise uses your markup",
 		Value = settings.smartSell,
 		Callback = function(on) settings.smartSell = on end,
 	})
@@ -597,7 +598,7 @@ return function(ctx)
 		addSale(speciesKey(kind, e), id, price, at)
 	end
 
-	-- The middle recent sale price, so one odd sale can't skew it
+	-- The middle recent sale price, only used for the Selling Fast box
 	local function typicalSale(key)
 		local sales = memory[key]
 		if not sales or #sales == 0 then return nil end
@@ -613,15 +614,72 @@ return function(ctx)
 	end
 
 	local lowest = {} -- [key] = cheapest listing seen, and when
+	local pages, gone, bought = {}, {}, {}
+
+	-- Listing ids start with the seller's user id
+	local function sellerOf(id) return tostring(id):match("^(%d+)_") end
+
+	-- Pets compare by income, eggs and fruits by the same mutations
+	local function sameOrBetter(other, e, kind)
+		if kind == "Pet" then return income(other) >= income(e) end
+		return mutationKey(other.Mutation) == mutationKey(e.Mutation)
+			and (tonumber(other.Giant) or 0) >= (tonumber(e.Giant) or 0)
+	end
+
+	-- Cheapest similar price, ignoring one-off steals. If nothing is as good,
+	-- uses the middle price of everything seen
+	local function goingPrice(similar, all)
+		table.sort(similar)
+		table.sort(all)
+		local i = 1
+		while #similar - i >= 2 and similar[i] < similar[i + 1] * 0.6 do i += 1 end
+		return similar[i] or all[math.ceil(#all / 2)]
+	end
+
+	-- Adds a page's prices to the two lists goingPrice needs
+	local function gatherPrices(e, entries, kind, similar, all)
+		for _, other in entries do
+			local price = tonumber(other.Price)
+			if price and other.Id ~= e.Id and not other.Mine and not bought[other.Id] then
+				table.insert(all, price)
+				if sameOrBetter(other, e, kind) then table.insert(similar, price) end
+			end
+		end
+	end
+
+	local function floorPrice(e, entries, kind)
+		local similar, all = {}, {}
+		gatherPrices(e, entries, kind, similar, all)
+		return goingPrice(similar, all)
+	end
+
+	-- True when the 5 cheapest listings are typically under 10 minutes old
+	local function sellsFast(entries)
+		local ages = {}
+		for i = 1, math.min(5, #entries) do
+			local ends = tonumber(entries[i].EndsAt)
+			if ends then table.insert(ages, os.time() - (ends - DURATION)) end
+		end
+		table.sort(ages)
+		return #ages > 0 and ages[math.ceil(#ages / 2)] < 600
+	end
+
+	-- Going price from the last page the sniper saw, or nil if that's too old
 	local function worth(key)
-		local value = typicalSale(key)
-		local low = lowest[key]
-		if low and os.time() - low.at < 600 then value = math.min(value or math.huge, low.price) end
-		return value
+		local parts = string.split(key, "|")
+		local kind = parts[1]
+		local e = { Tier = parts[2], Name = parts[3], Mutation = parts[4], Giant = tonumber(parts[5]) }
+		local rows, newest = {}, 0
+		for _, row in pages[kind .. "|" .. (kind == "Pet" and e.Tier or e.Name)] or {} do
+			local seen = lowest[row.key]
+			if seen then newest = math.max(newest, seen.at) end
+			table.insert(rows, row.e)
+		end
+		if os.time() - newest > 600 then return nil end
+		return floorPrice(e, rows, kind)
 	end
 
 	-- Compares each page with the last one to spot listings that sold
-	local pages, gone, bought = {}, {}, {}
 	local function watchPage(kind, cat, entries)
 		if #entries == 0 then return end
 		local now = os.time()
@@ -637,10 +695,10 @@ return function(ctx)
 				local key = itemKey(kind, e)
 				if not e.Mine then lows[key] = math.min(lows[key] or math.huge, price) end
 
-				-- same item back at about the same price = relisted, not sold
+				-- same item back from the same seller = relisted, not sold
 				if previous and not previous[e.Id] then
 					for id, g in gone do
-						if g.key == key and math.abs(g.price - price) <= g.price * 0.1 then
+						if g.key == key and sellerOf(id) == sellerOf(e.Id) then
 							gone[id] = nil
 							break
 						end
@@ -741,7 +799,6 @@ return function(ctx)
 	local function updateProfit(mine)
 		if not (mine and type(mine.history) == "table") then return end
 
-		-- your own sales are the most reliable price data
 		for _, t in mine.history do
 			if t.What == "Sold" and t.Currency == CURRENCY and tonumber(t.Amount) and tonumber(t.At) then
 				recordSale(t.Kind, t, "own" .. t.At, t.Amount, t.At)
@@ -789,6 +846,7 @@ return function(ctx)
 	local WAIT_LIMIT = 30 * 60
 	local LOOSE_AFTER = 2 * 60 -- sniped items: ignore mutations if no exact match by then
 	local MAX_FAILS = 5
+	local MAX_PAGES = 25 -- most pages checked to price one item
 	local priority = 0 -- above 0 = the sniper pauses so selling gets through
 	local SAVE_FILE = "JamisMarketSniper_" .. player.UserId .. ".json"
 
@@ -858,10 +916,31 @@ return function(ctx)
 		return handle
 	end
 
+	-- Goes through the pages, cheapest first, until it finds items as good or better
+	local function deepWorth(kind, e)
+		local cat = kind == "Pet" and e.Tier or e.Name
+		local similar, all = {}, {}
+		local page, last = 1, 1
+		while page <= last and page <= MAX_PAGES do
+			if not alive() then return nil end
+			local r = askFirst("list", kind, CURRENCY, cat, page)
+			if not (r and r.ok and type(r.entries) == "table") then return nil end
+			last = tonumber(r.pages) or 1
+			gatherPrices(e, r.entries, kind, similar, all)
+			if #similar >= 3 then break end
+			page += 1
+			task.wait(0.25)
+		end
+		return goingPrice(similar, all)
+	end
+
 	local function listPrice(p)
 		if p.price then return p.price end -- relists keep their price
-		local market = settings.smartSell and worth(itemKey(p.kind, p.e))
-		local price = market and clampPrice(market) or sellPrice(p.e.Price)
+		if settings.smartSell and (not p.market or os.clock() - p.marketAt > 300) then
+			p.market = deepWorth(p.kind, p.e) or worth(itemKey(p.kind, p.e))
+			p.marketAt = os.clock()
+		end
+		local price = settings.smartSell and p.market and clampPrice(p.market) or sellPrice(p.e.Price)
 		return math.max(price, breakEven(p.e.Price))
 	end
 
@@ -897,7 +976,10 @@ return function(ctx)
 			local finished = false
 
 			if handle then
+				if settings.smartSell and not p.price then setSell("Checking the going price for " .. name) end
 				local price = listPrice(p)
+				if not active(p) then continue end -- Auto Sell was turned off while pricing
+
 				local r = askFirst("sell", handle, p.kind, CURRENCY, price)
 				if r and r.ok then
 					claimed[handle] = os.clock()
@@ -1084,39 +1166,14 @@ return function(ctx)
 		return kind ~= "Pet" or income(e) >= k.minIncome
 	end
 
-	-- Pets compare by income, eggs and fruits by the same mutations
-	local function sameOrBetter(other, e, kind)
-		if kind == "Pet" then return income(other) >= income(e) end
-		return mutationKey(other.Mutation) == mutationKey(e.Mutation)
-			and (tonumber(other.Giant) or 0) >= (tonumber(e.Giant) or 0)
-	end
-
-	-- Cheapest listing that's as good or better. If none is on this page,
-	-- the page's highest price is used as a safe low guess
-	local function fairPrice(e, entries, kind)
-		local fair, highest
-		for _, other in entries do
-			local price = tonumber(other.Price)
-			if price and other.Id ~= e.Id and not tried[other.Id] then
-				highest = math.max(highest or 0, price)
-				if sameOrBetter(other, e, kind) then fair = math.min(fair or math.huge, price) end
-			end
-		end
-		return fair or highest
-	end
-
-	-- Smart Deals: value is the lower of recent sales and current listings
+	-- Smart Deals: compares the price with what similar items go for right now
 	local function judge(e, entries, kind)
-		local key = itemKey(kind, e)
 		local demand = demandFor(kind, e)
-		if demand < settings.minDemand then return nil end
-		if (heldCount[key] or 0) >= settings.maxHold then return nil end
+		if demand < settings.minDemand and not sellsFast(entries) then return nil end
+		if (heldCount[itemKey(kind, e)] or 0) >= settings.maxHold then return nil end
 
-		local value = fairPrice(e, entries, kind)
-		local sale = typicalSale(key)
-		if sale then value = math.min(value or math.huge, sale) end
+		local value = floorPrice(e, entries, kind)
 		if not value then return nil end
-
 		local profit = (value * KEEP - e.Price) / e.Price * 100
 		if profit < settings.minProfit then return nil end
 		return profit, demand
@@ -1307,9 +1364,10 @@ return function(ctx)
 		end
 	end)
 
-	-- 15. Self-checks: number reading and sell price
+	-- 15. Self-checks: number reading, sell price and going price
 	assert(parseNumber("2.5k") == 2500 and parseNumber("1T") == 1e12 and parseNumber("1Qi") == 1e18
 		and math.abs(parseNumber("2Tg") / 2e93 - 1) < 1e-9 and parseNumber("abc") == nil, "parseNumber broken")
+	assert(goingPrice({ 45, 12, 46 }, { 12, 45, 46 }) == 45, "goingPrice broken") -- the 12 is a steal, not the price
 	do -- 100 paid: +20% = 120, +5 = 105
 		local mode, pct, add = settings.markupMode, settings.markupPct, settings.markupAdd
 		settings.markupPct, settings.markupAdd = 20, 5
