@@ -1710,7 +1710,73 @@ return function(ctx)
 		end
 	end)
 
-	-- 15. Reports Tab (copies everything needed to check how the script is doing)
+	-- 15. Training Tab
+	task.spawn(function()
+		local TrainingTab = Window:Tab({ Title = "Training", Icon = "dumbbell" })
+		local canClick = getconnections ~= nil
+		local autoPop = false
+		local pops, popAdded -- the TrainPops gui being watched, and its connection
+
+		local function clickPop(pop)
+			if not autoPop or pop.Name ~= "Pop" then return end
+			local btn = pop:WaitForChild("Button", 1)
+			if not (btn and autoPop and alive()) then return end
+			local ok, err = pcall(function()
+				for _, sig in { btn.MouseButton1Click, btn.Activated } do
+					for _, c in getconnections(sig) do c:Fire() end
+				end
+			end)
+			if not ok then warn("[Sniper] Training pop error:", err) end
+		end
+
+		-- Pops already on screen when it's turned on
+		local function clickExisting()
+			for _, pop in pops and pops:GetChildren() or {} do task.spawn(clickPop, pop) end
+		end
+
+		TrainingTab:Button({
+			Title = "Teleport to Training Spot",
+			Desc = "Moves you to the training spot on your own plot",
+			Callback = function()
+				local ok, err = pcall(function()
+					local character = assert(player.Character, "no character yet")
+					local plotId = assert(player:GetAttribute("PlotId"), "you don't have a plot yet")
+					local plot = workspace.Plots["Plot" .. plotId]
+					character:PivotTo(plot.Base.Training.TrainingSpot.CFrame * CFrame.new(0, 3, -6))
+				end)
+				if not ok then
+					warn("[Sniper] Teleport error:", err)
+					WindUI:Notify({ Title = "Teleport failed", Content = tostring(err), Duration = 5 })
+				end
+			end,
+		})
+
+		TrainingTab:Toggle({
+			Title = "Auto Training Pop",
+			Desc = canClick and "Clicks training pops as soon as they appear" or "Your executor doesn't support getconnections",
+			Value = false,
+			Callback = function(on)
+				autoPop = on and canClick
+				if autoPop then clickExisting() end
+			end,
+		})
+
+		-- Reconnects if the game replaces TrainPops, for example when you respawn
+		while alive() do
+			local gui = player:FindFirstChild("PlayerGui")
+			local current = gui and gui:FindFirstChild("TrainPops")
+			if current ~= pops then
+				if popAdded then popAdded:Disconnect() end
+				pops = current
+				popAdded = current and current.ChildAdded:Connect(clickPop)
+				clickExisting()
+			end
+			task.wait(1)
+		end
+		if popAdded then popAdded:Disconnect() end
+	end)
+
+	-- 16. Reports Tab (copies everything needed to check how the script is doing)
 	task.spawn(function()
 		local ReportsTab = Window:Tab({ Title = "Reports", Icon = "clipboard-copy" })
 		local working = false
@@ -1857,7 +1923,7 @@ return function(ctx)
 		})
 	end)
 
-	-- 16. Self-checks: number reading, sell price and going price
+	-- 17. Self-checks: number reading, sell price and going price
 	task.spawn(function()
 		assert(parseNumber("2.5k") == 2500 and parseNumber("1T") == 1e12 and parseNumber("1Qi") == 1e18
 			and math.abs(parseNumber("2Tg") / 2e93 - 1) < 1e-9 and parseNumber("abc") == nil, "parseNumber broken")
