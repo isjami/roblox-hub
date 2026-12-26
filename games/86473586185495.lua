@@ -2,6 +2,7 @@ return function(ctx)
 	local WindUI = ctx.WindUI
 	local Window = ctx.Window
 	local player = ctx.player
+	local HttpService = ctx.HttpService
 
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
@@ -79,6 +80,32 @@ return function(ctx)
 		reserve = 0, -- never spend below this balance
 	}
 
+	-- Saved settings and sell queue, one file per account
+	local SAVE_FILE = "JamisMarketSniper_" .. player.UserId .. ".json"
+	local canSave = writefile ~= nil and readfile ~= nil and isfile ~= nil
+	local saved = {}
+	if canSave then
+		local ok, data = pcall(function()
+			return isfile(SAVE_FILE) and HttpService:JSONDecode(readfile(SAVE_FILE)) or {}
+		end)
+		if ok and type(data) == "table" then saved = data end
+	end
+
+	local function restore(target, source)
+		for key, value in target do
+			local old = source[key]
+			if type(old) == type(value) then
+				if type(value) == "table" and key ~= "cats" and key ~= "muts" then
+					restore(value, old)
+				else
+					target[key] = old
+				end
+			end
+		end
+	end
+	if type(saved.settings) == "table" then restore(settings, saved.settings) end
+	settings.on = false -- Auto Buy always starts off, so an update never spends by itself
+
 	-- 3. Helpers
 	local SUFFIXES = {
 		"K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc", "Ud", "Dd", "Td", "Qad", "Qid",
@@ -94,6 +121,15 @@ return function(ctx)
 		if not num then return nil end
 		if suffix == "" then return num end
 		return SUFFIX[suffix] and num * SUFFIX[suffix] or nil
+	end
+
+	-- 2500000 -> "2.5M", in a form parseNumber can read back
+	local function shortNumber(n)
+		for i = #SUFFIXES, 1, -1 do
+			local size = 10 ^ (3 * i)
+			if n >= size then return ("%g%s"):format(n / size, SUFFIXES[i]) end
+		end
+		return ("%g"):format(n)
 	end
 
 	local function format(fn, n)
@@ -190,8 +226,8 @@ return function(ctx)
 	end
 
 	-- A number plus a suffix picked from a list. Typing the suffix (2.5M) works too
-	local function suffixInput(tab, title, desc, onChange)
-		local raw, multiplier = "0", 1
+	local function suffixInput(tab, title, desc, value, onChange)
+		local raw, multiplier = shortNumber(value), 1
 		local function apply()
 			local n = parseNumber(raw)
 			if not n then return false end
@@ -202,11 +238,11 @@ return function(ctx)
 		tab:Input({
 			Title = title,
 			Desc = desc,
-			Value = "0",
+			Value = raw,
 			Placeholder = "e.g. 2.5",
-			Callback = function(value)
+			Callback = function(text)
 				local previous = raw
-				raw = tostring(value)
+				raw = tostring(text)
 				if not apply() then
 					raw = previous
 					invalid(title)
@@ -345,7 +381,7 @@ return function(ctx)
 		end)
 
 		if kind == "Pet" then
-			suffixInput(Tab, "Min Income", "Least $/s a pet must make", function(n) k.minIncome = n end)
+			suffixInput(Tab, "Min Income", "Least $/s a pet must make", k.minIncome, function(n) k.minIncome = n end)
 		end
 
 		multiDropdown(Tab, info.List, "What to watch", CATS[kind], k.cats, function(set)
@@ -362,7 +398,7 @@ return function(ctx)
 	-- 7. Selling Tab
 	local SellTab = Window:Tab({ Title = "Selling", Icon = "tag" })
 
-	local setSell = statusSetter(SellTab:Paragraph({ Title = "Auto Sell Status", Desc = "Off" }), "Off")
+	local setSell = statusSetter(SellTab:Paragraph({ Title = "Sell Queue", Desc = "Off" }), "Off")
 
 	SellTab:Toggle({
 		Title = "Auto Sell Bought",
@@ -375,12 +411,13 @@ return function(ctx)
 		pct = { Title = "Markup %", Desc = "Percent added on top of what you paid", Key = "markupPct" },
 		add = { Title = "Markup Amount", Desc = CURRENCY .. " added on top of what you paid", Key = "markupAdd" },
 	}
+	if not MARKUP[settings.markupMode] then settings.markupMode = "pct" end
 	local MarkupInput
 
 	SellTab:Dropdown({
 		Title = "Markup Type",
 		Values = { "Percent", "Flat Amount" },
-		Value = "Percent",
+		Value = settings.markupMode == "add" and "Flat Amount" or "Percent",
 		Callback = function(option)
 			settings.markupMode = optionName(option) == "Flat Amount" and "add" or "pct"
 			if not MarkupInput then return end
@@ -393,10 +430,11 @@ return function(ctx)
 		end,
 	})
 
+	local startMarkup = MARKUP[settings.markupMode]
 	MarkupInput = SellTab:Input({
-		Title = MARKUP.pct.Title,
-		Desc = MARKUP.pct.Desc,
-		Value = tostring(settings.markupPct),
+		Title = startMarkup.Title,
+		Desc = startMarkup.Desc,
+		Value = tostring(settings[startMarkup.Key]),
 		Placeholder = "e.g. 20, 2.5K",
 		Callback = function(raw)
 			local info = MARKUP[settings.markupMode]
@@ -463,7 +501,14 @@ return function(ctx)
 		return found
 	end
 
-	-- strict also compares mutation and giant, so relisting finds the exact item
+	-- "Wet+Shiny" and "Shiny+Wet" count as the same
+	local function mutationKey(mutation)
+		local parts = string.split(mutation or "Normal", "+")
+		table.sort(parts)
+		return table.concat(parts, "+")
+	end
+
+	-- strict also compares mutation and giant
 	local function sameItem(kind, tool, item, strict)
 		local ok, mutation, giant
 		if kind == "Pet" then
@@ -477,16 +522,63 @@ return function(ctx)
 			mutation, giant = tool:GetAttribute("Mutation"), tool:GetAttribute("Giant")
 		end
 		if ok and strict then
-			ok = (mutation or "Normal") == (item.Mutation or "Normal")
+			ok = mutationKey(mutation) == mutationKey(item.Mutation)
 				and (tonumber(giant) or 0) == (tonumber(item.Giant) or 0)
 		end
 		return ok
 	end
 
-	-- 9. Auto Sell (bought items can arrive over a minute late, so they queue)
-	local pending, claimed = {}, {}
-	local WAIT_LIMIT = 15 * 60
+	-- 9. Sell Queue (sniped items and relisted items both wait here)
+	local pending = {}
+	local claimed = {} -- [handle] = when it was listed, so a slow Tool isn't listed twice
+	local WAIT_LIMIT = 30 * 60
+	local LOOSE_AFTER = 2 * 60 -- sniped items: ignore mutations if no exact match by then
+	local MAX_FAILS = 5
 	local priority = 0 -- above 0 = the sniper pauses so selling gets through
+
+	local lastSave = ""
+	local function save()
+		if not canSave or not alive() then return end
+		local queue = {}
+		for _, p in pending do
+			local before = {}
+			if p.kind ~= "Fruit" then -- fruit handles are Tools, which can't be saved
+				for handle in p.before do table.insert(before, handle) end
+			end
+			table.insert(queue, {
+				kind = p.kind, at = p.at, price = p.price, relist = p.relist, listingId = p.listingId, before = before,
+				e = { Name = p.e.Name, Tier = p.e.Tier, Mutation = p.e.Mutation, Giant = p.e.Giant, Price = p.e.Price },
+			})
+		end
+		pcall(function()
+			local data = HttpService:JSONEncode({ settings = settings, queue = queue })
+			if data == lastSave then return end
+			writefile(SAVE_FILE, data)
+			lastSave = data
+		end)
+	end
+
+	local function enqueue(p)
+		p.at = os.time()
+		p.fails = 0
+		table.insert(pending, p)
+		task.spawn(save)
+		return p
+	end
+
+	-- Bring back whatever the last run hadn't listed yet
+	for _, p in type(saved.queue) == "table" and saved.queue or {} do
+		if type(p) == "table" and CATS[p.kind] and type(p.e) == "table" and tonumber(p.e.Price) then
+			local before = {}
+			if p.kind == "Fruit" then
+				before = itemTools("Fruit")
+			else
+				for _, handle in p.before or {} do before[handle] = true end
+			end
+			p.before, p.fails, p.at = before, 0, tonumber(p.at) or os.time()
+			table.insert(pending, p)
+		end
+	end
 
 	local function askFirst(...)
 		priority += 1
@@ -500,9 +592,29 @@ return function(ctx)
 		return r
 	end
 
+	local function findItem(p, tools)
+		local function search(strict)
+			for h, tool in tools do
+				local recent = claimed[h] and os.clock() - claimed[h] < 20
+				if not p.before[h] and not recent and sameItem(p.kind, tool, p.e, strict) then return h end
+			end
+			return nil
+		end
+		local handle = search(true)
+		if not handle and not p.relist and os.time() - p.at > LOOSE_AFTER then handle = search(false) end
+		return handle
+	end
+
+	-- Relists always finish, even if Auto Sell is off
+	local function active(p) return p.relist or settings.autoSell end
+
 	local function sellPending()
-		if #pending == 0 then
-			setSell("Nothing to sell: no items waiting from this session")
+		local waiting = 0
+		for _, p in pending do
+			if active(p) then waiting += 1 end
+		end
+		if waiting == 0 then
+			setSell(settings.autoSell and "Nothing waiting to be listed" or "Off")
 			return
 		end
 
@@ -510,104 +622,93 @@ return function(ctx)
 		for _, item in mine and mine.inbox or {} do askFirst("collect", item.Index) end
 
 		local note = "waiting for items to arrive"
-		local tools = {}
 		for i = #pending, 1, -1 do
-			if not (alive() and settings.autoSell) then return end
+			if not alive() then return end
 			local p = pending[i]
-			local name = itemName(p.e.Name, p.e.Mutation)
-			tools[p.kind] = tools[p.kind] or itemTools(p.kind)
+			if not active(p) then continue end
 
-			local handle
-			for h, tool in tools[p.kind] do
-				if not p.before[h] and not claimed[h] and sameItem(p.kind, tool, p.e) then
-					handle = h
-					break
-				end
-			end
+			local name = itemName(p.e.Name, p.e.Mutation)
+			local handle = findItem(p, itemTools(p.kind))
+			local finished = false
 
 			if handle then
-				local price = sellPrice(p.e.Price)
+				local price = p.price or sellPrice(p.e.Price)
 				local r = askFirst("sell", handle, p.kind, CURRENCY, price)
 				if r and r.ok then
-					claimed[handle] = true
-					table.remove(pending, i)
-					history("Listed", name, price)
+					claimed[handle] = os.clock()
+					finished = true
+					history(p.relist and "Relisted" or "Listed", name, price)
 				elseif r and r.code == "Full" then
 					note = "listing slots are full, will retry"
 					break
 				elseif r == nil or isBusy(r) then
 					note = "market busy, will retry"
 				else
-					table.remove(pending, i)
-					history("Failed", name, price, "sell: " .. why(r))
+					p.fails += 1
+					note = name .. " refused (" .. why(r) .. "), will retry"
+					if p.fails >= MAX_FAILS then
+						finished = true
+						history("Failed", name, price, "sell: " .. why(r))
+					end
 				end
 				task.wait(0.5)
-			elseif os.clock() - p.at > WAIT_LIMIT then
+			elseif os.time() - p.at > WAIT_LIMIT then
+				finished = true
+				history("Failed", name, nil, "never arrived in your bag")
+			end
+
+			if finished then
+				p.done = true
 				table.remove(pending, i)
-				history("Failed", name, nil, "never arrived")
+				waiting -= 1
+				save()
 			end
 		end
-		setSell(#pending > 0 and (#pending .. " in queue, " .. note) or "Everything is listed")
+		setSell(waiting > 0 and (waiting .. " in queue, " .. note) or "Everything is listed")
 	end
 
 	task.spawn(function()
 		while alive() do
-			if settings.autoSell then
-				local ok, err = pcall(sellPending)
-				if not ok then
-					warn("[Sniper] Auto sell error:", err)
-					setSell("Error: " .. tostring(err))
-				end
-			else
-				setSell("Off")
+			local ok, err = pcall(sellPending)
+			if not ok then
+				warn("[Sniper] Sell queue error:", err)
+				setSell("Error: " .. tostring(err))
 			end
 			task.wait(3)
 		end
 	end)
 
-	-- 10. Auto Relist
-	local function relist(listing)
-		local item = listing.Item
-		local kind = item.Kind
-		local name = itemName(item.Name, item.Mutation)
-		local before = itemTools(kind)
-
-		local c = askFirst("cancel", listing.Id)
-		if not (c and c.code == "Returned") then
-			if not (c and c.code == "Sold") then
-				history("Failed", name, listing.Price, "relist: " .. why(c))
-			end
-			return
-		end
-
-		local handle
-		for _ = 1, 60 do -- it can come back late, like after a buy
-			for h, tool in itemTools(kind) do
-				if not before[h] and sameItem(kind, tool, item, true) then
-					handle = h
-					break
-				end
-			end
-			if handle or not alive() then break end
+	task.spawn(function()
+		while alive() do
+			save()
 			task.wait(2)
 		end
-		if not handle then
-			history("Failed", name, listing.Price, "relist: did not come back")
+	end)
+
+	-- 10. Auto Relist (cancels a listing, then the sell queue puts it back)
+	local function relist(listing)
+		for _, p in pending do
+			if p.listingId == listing.Id then return end -- already waiting
+		end
+
+		local item = listing.Item
+		local before = itemTools(item.Kind)
+		local c = askFirst("cancel", listing.Id)
+		if c and c.code == "Sold" then return end
+		if c and c.code == "Later" then return end -- not cancelled, next round tries again
+
+		if c and c.code ~= "Returned" and c.code ~= "Pending" then
+			history("Failed", itemName(item.Name, item.Mutation), listing.Price, "relist: " .. why(c))
 			return
 		end
 
-		claimed[handle] = true
-		local r
-		for _ = 1, 4 do
-			r = askFirst("sell", handle, kind, listing.Currency or CURRENCY, listing.Price)
-			if not isBusy(r) then break end
-			task.wait(1.5)
-		end
-		if r and r.ok then
-			history("Relisted", name, listing.Price)
-		else
-			history("Failed", name, listing.Price, "relist: " .. why(r))
-		end
+		-- no answer also lands here, in case the cancel did go through
+		local p = enqueue({
+			kind = item.Kind, before = before, relist = true, listingId = listing.Id, price = listing.Price,
+			e = { Name = item.Name, Tier = item.Tier, Mutation = item.Mutation, Giant = item.Giant, Price = listing.Price },
+		})
+		local started = os.clock()
+		while alive() and not p.done and os.clock() - started < 60 do task.wait(0.5) end
 	end
 
 	task.spawn(function()
@@ -620,7 +721,8 @@ return function(ctx)
 				local mine = askFirst("mine", true)
 				for _, listing in mine and mine.listings or {} do
 					if not (alive() and settings.autoRelist) then break end
-					if listing.Step == "Open" and listing.Item and CATS[listing.Item.Kind] then
+					local sameCurrency = listing.Currency == nil or listing.Currency == CURRENCY
+					if listing.Step == "Open" and listing.Item and CATS[listing.Item.Kind] and sameCurrency then
 						local ok, err = pcall(relist, listing)
 						if not ok then warn("[Sniper] Relist error:", err) end
 						task.wait(1.5)
@@ -661,7 +763,7 @@ return function(ctx)
 	-- Pets compare by income, eggs and fruits by the same mutations
 	local function sameOrBetter(other, e, kind)
 		if kind == "Pet" then return income(other) >= income(e) end
-		return (other.Mutation or "Normal") == (e.Mutation or "Normal")
+		return mutationKey(other.Mutation) == mutationKey(e.Mutation)
 			and (tonumber(other.Giant) or 0) >= (tonumber(e.Giant) or 0)
 	end
 
@@ -700,166 +802,4 @@ return function(ctx)
 	end
 
 	local function buyFrom(entries, kind)
-		for _, pick in pickDeals(entries, kind) do
-			local e = pick.e
-			if not (alive() and settings.on and settings.kinds[kind].on) then return end
-			if not wanted(e, kind) then continue end
-			if balance() - settings.reserve < e.Price then
-				setStatus("Not enough " .. CURRENCY .. " for " .. tostring(e.Name))
-				continue
-			end
-
-			tried[e.Id] = true
-			local before = itemTools(kind)
-			local r
-			for _ = 1, BUY_TRIES do
-				r = ask("buy", e.Id, CURRENCY, e.Price)
-				if not isBusy(r) or not (alive() and settings.on) then break end
-				task.wait(0.2)
-			end
-			if isBusy(r) then
-				tried[e.Id] = nil -- still busy: try again on a later scan
-				return
-			end
-
-			local name = itemName(e.Name, e.Mutation)
-			if r and r.ok and r.code ~= "Refunded" then
-				local note = kind == "Pet" and (money(income(e)) .. "/s") or kind
-				if pick.profit then note ..= ("   est. +%d%%"):format(math.floor(pick.profit)) end
-				history("Bought", name, e.Price, note)
-				-- queued even with Auto Sell off, so turning it on later still sells it
-				table.insert(pending, { e = e, kind = kind, before = before, at = os.clock() })
-			else
-				history("Missed", name, e.Price, why(r))
-			end
-		end
-	end
-
-	local function backOff()
-		if os.clock() - lastBackoff < 0.5 then return end -- one slowdown per burst
-		lastBackoff = os.clock()
-		gap = math.min(MAX_GAP, gap * 1.5)
-	end
-
-	local function scan(kind, cat)
-		inFlight += 1
-		local released = false
-		local function release()
-			if released then return end
-			released = true
-			inFlight -= 1
-		end
-		task.delay(5, release) -- a lost reply can't block scanning
-
-		local list = ask("list", kind, CURRENCY, cat, 1) -- page 1 = cheapest
-		release()
-
-		if list and list.ok and type(list.entries) == "table" then
-			gap = math.max(MIN_GAP, gap * 0.97)
-			local matches = #pickDeals(list.entries, kind)
-			setStatus(("Watching | %s %s | %s: %d fit your filters | every %.2fs"):format(
-				amount(balance()), CURRENCY, cat, matches, gap
-			))
-			buying += 1
-			buyStart = os.clock()
-			local ok, err = pcall(buyFrom, list.entries, kind)
-			buying -= 1
-			if not ok then warn("[Sniper] Buy error:", err) end
-		else
-			backOff()
-			if list and list.code == "Later" then setStatus("Market is busy, slowing down...") end
-		end
-	end
-
-	local function activeTargets()
-		local targets = {}
-		for _, kind in KINDS do
-			local k = settings.kinds[kind]
-			if k.on then
-				for _, cat in CATS[kind] do
-					if k.cats[cat] then table.insert(targets, { kind = kind, cat = cat }) end
-				end
-			end
-		end
-		return targets
-	end
-
-	task.spawn(function()
-		local index = 0
-		while alive() do
-			if not settings.on then
-				setStatus("Off")
-				task.wait(0.25)
-				continue
-			end
-
-			local targets = activeTargets()
-			if #targets == 0 then
-				setStatus("Nothing to buy: turn on a kind and pick something in its list")
-				task.wait(0.25)
-				continue
-			end
-
-			-- scanning pauses while a buy or a sell is being sent
-			local buyActive = buying > 0 and os.clock() - buyStart < 3
-			if inFlight < MAX_IN_FLIGHT and not buyActive and priority == 0 then
-				index = index % #targets + 1
-				local target = targets[index]
-				task.spawn(scan, target.kind, target.cat)
-				task.wait(gap)
-			else
-				task.wait()
-			end
-		end
-	end)
-
-	-- 12. Upgrades Tab
-	local MAX_INCUBATORS = type(Config.IncubatorPrices) == "table" and #Config.IncubatorPrices or 0
-	if MAX_INCUBATORS == 0 then MAX_INCUBATORS = 4 end
-	local upgrades = { train = false, incubators = false }
-
-	local UpgradesTab = Window:Tab({ Title = "Upgrades", Icon = "trending-up" })
-
-	UpgradesTab:Toggle({
-		Title = "Auto Upgrade Train",
-		Desc = TrainUpgrade and "Tries to upgrade the train every second" or "TrainUpgrade remote not found",
-		Value = false,
-		Callback = function(on) upgrades.train = on end,
-	})
-
-	UpgradesTab:Toggle({
-		Title = "Auto Upgrade Incubators",
-		Desc = UpgradeIncubator and ("Upgrades incubators 1 to " .. MAX_INCUBATORS) or "UpgradeIncubator remote not found",
-		Value = false,
-		Callback = function(on) upgrades.incubators = on end,
-	})
-
-	task.spawn(function()
-		while alive() do
-			if upgrades.train and TrainUpgrade then
-				TrainUpgrade:FireServer()
-			end
-			if upgrades.incubators and UpgradeIncubator then
-				for i = 1, MAX_INCUBATORS do
-					if not (alive() and upgrades.incubators) then break end
-					UpgradeIncubator:FireServer(i)
-					task.wait(0.25)
-				end
-			end
-			task.wait(1)
-		end
-	end)
-
-	-- 13. Self-checks: number reading and sell price
-	assert(parseNumber("2.5k") == 2500 and parseNumber("1T") == 1e12 and parseNumber("1Qi") == 1e18
-		and math.abs(parseNumber("2Tg") / 2e93 - 1) < 1e-9 and parseNumber("abc") == nil, "parseNumber broken")
-	do -- 100 paid: +20% = 120, +5 = 105
-		local mode, pct, add = settings.markupMode, settings.markupPct, settings.markupAdd
-		settings.markupPct, settings.markupAdd = 20, 5
-		settings.markupMode = "pct"
-		assert(sellPrice(100) == 120, "sellPrice % broken")
-		settings.markupMode = "add"
-		assert(sellPrice(100) == 105, "sellPrice + broken")
-		settings.markupMode, settings.markupPct, settings.markupAdd = mode, pct, add
-	end
-end
+		for _, pick in
